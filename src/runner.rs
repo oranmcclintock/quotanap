@@ -86,7 +86,8 @@ pub async fn run_supervised_turn(cfg: &RunConfig, handoff: &HandoffState) -> Res
     let prompt = build_prompt(handoff, &cfg.handoff_path, cfg.zone);
 
     let mut cmd = Command::new(&cfg.agy_bin);
-    cmd.current_dir(&cfg.repo_dir)
+    cmd.env("QUOTANAP_MANAGED", "1")
+        .current_dir(&cfg.repo_dir)
         .args([
             "-p",
             &prompt,

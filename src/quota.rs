@@ -98,7 +98,7 @@ pub struct UsageCommand {
     pub data: UsageData,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct UsageData {
     pub groups: Vec<ModelGroup>,
 }
@@ -284,6 +284,7 @@ pub async fn fetch_usage(
 async fn poll_once(agy_bin: &str, timeout_secs: u64) -> Result<UsageData> {
     let effective_timeout = timeout_secs.max(1);
     let child = Command::new(agy_bin)
+        .env("QUOTANAP_MANAGED", "1")
         .args([
             "-p",
             "/usage",

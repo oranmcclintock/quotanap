@@ -10,17 +10,25 @@ Install the binary:
 cargo install --path .
 ```
 
-Start a task directly from your repo directory (creates `.quotanap/handoff.json`, loops across slices, and schedules a reboot-safe systemd wake timer automatically if quota runs out):
+Start a task directly (creates `.quotanap/handoff.json`, loops across slices, and schedules a reboot-safe systemd wake timer automatically if quota runs out):
 
 ```bash
-quotanap "Refactor parser and add edge-case tests"
+quotanap "Refactor parser and add edge-case tests" -d /path/to/repo
 ```
 
-Resume an in-progress task in the current directory (or show live quota if no handoff exists):
+Resume an in-progress task (omit `-d` to use the current directory; prints live quota if no handoff exists):
 
 ```bash
-quotanap
+quotanap -d /path/to/repo
 ```
+
+Install the global `/quotanap` skill and `PreInvocation` quota guardrail hook for Antigravity IDE, Antigravity App, and `agy` CLI:
+
+```bash
+quotanap install-ide
+```
+
+Once installed, any interactive IDE or App workflow gets a cached `PreInvocation` check (60-second local cache, `<5ms` on cache hits): it warns once in the yellow zone, injects a checkpoint-and-stop instruction on the first red-zone turn with a 2-turn grace window to write `.quotanap/handoff.json` and commit, and hard-terminates if execution keeps burning tokens past the grace window. Type `/quotanap` in a fresh IDE chat after quota resets to resume from `.quotanap/handoff.json`. Remove both anytime with `quotanap uninstall-ide`.
 
 Check current quota without spending tokens:
 

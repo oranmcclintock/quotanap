@@ -1403,3 +1403,128 @@ exit 99
     assert_eq!(v["status"], "CHECKPOINTED");
     assert_eq!(v["handoff"]["task_id"], "resume-me");
 }
+
+#[test]
+fn dir_flag_targets_external_repo_for_start_and_resume() {
+    let caller_dir = TempDir::new().unwrap();
+    let target_dir = TempDir::new().unwrap();
+    let fake_agy = write_fake_agy(
+        caller_dir.path(),
+        &format!(
+            r#"
+if [[ "$*" == *"/usage"* ]]; then
+  cat <<'JSON'
+{GREEN_USAGE_JSON}
+JSON
+  exit 0
+fi
+exit 99
+"#
+        ),
+    );
+
+    let start = Command::new(bin_path())
+        .current_dir(caller_dir.path())
+        .args([
+            "Ship IDE feature",
+            "-d",
+            target_dir.path().to_str().unwrap(),
+            "--dry-run",
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(target_dir.path().join(".quotanap/handoff.json").exists());
+    assert!(!caller_dir.path().join(".quotanap/handoff.json").exists());
+
+    let resume = Command::new(bin_path())
+        .current_dir(caller_dir.path())
+        .args([
+            "-d",
+            target_dir.path().to_str().unwrap(),
+            "--dry-run",
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resume.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&resume.stderr)
+    );
+    let v: Value = serde_json::from_slice(&resume.stdout).unwrap();
+    assert_eq!(v["status"], "CHECKPOINTED");
+    assert_eq!(v["handoff"]["task_id"], "ship-ide-feature");
+}
+
+#[test]
+fn hook_subcommand_respects_managed_env_and_hard_stops_after_grace() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let fake_agy = write_fake_agy(
+        tmp.path(),
+        r#"
+cat <<'JSON'
+{"conversation_id":"","status":"SUCCESS","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.70,"reset_time":"2099-01-07T00:00:00Z"},{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.03,"reset_time":"2099-01-01T05:00:00Z"}]}]}}}
+JSON
+"#,
+    );
+
+    let payload = r#"{"conversationId":"ide-conv-1","cwd":"/tmp/demo","modelName":"gemini-4-neon-medium","invocationNum":1,"hookEventName":"PreInvocation"}"#;
+
+    let run_hook = |managed: bool| -> Value {
+        let mut cmd = Command::new(bin_path());
+        cmd.args([
+            "hook",
+            "--red-grace-turns",
+            "1",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if managed {
+            cmd.env("QUOTANAP_MANAGED", "1");
+        } else {
+            cmd.env_remove("QUOTANAP_MANAGED");
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Managed subprocess must be a strict no-op
+    assert_eq!(run_hook(true), serde_json::json!({}));
+
+    // Hit 0: soft checkpoint instruction
+    let first = run_hook(false);
+    assert!(first.get("injectSteps").is_some());
+    assert!(first.get("terminationBehavior").is_none());
+
+    // Hit 1: grace turn
+    assert_eq!(run_hook(false), serde_json::json!({}));
+
+    // Hit 2: hard terminate backstop
+    let third = run_hook(false);
+    assert_eq!(third["terminationBehavior"], "terminate");
+}

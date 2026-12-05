@@ -1,3 +1,5 @@
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -7,12 +9,17 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 use quotanap::git;
+use quotanap::hook::{
+    HookConfig, PreInvocationInput, default_cache_dir, default_gemini_config_dir,
+    install_ide_in_dir, run_pre_invocation_hook, uninstall_ide_in_dir,
+};
 use quotanap::quota::{QuotaDecision, QuotaThresholds, decide_quota, fetch_usage};
 use quotanap::runner::{RunConfig, WorkerOutcome, run_supervised_turn};
 use quotanap::schema::{HandoffState, SupervisorOutcome};
 use quotanap::wake;
 
 const DEFAULT_HANDOFF_REL: &str = ".quotanap/handoff.json";
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/quotanap/SKILL.md");
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,8 +29,12 @@ const DEFAULT_HANDOFF_REL: &str = ".quotanap/handoff.json";
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Start a task directly in the current repo: `quotanap "Refactor parser and add tests"`
+    /// Start a task directly: `quotanap "Refactor parser" -d /path/to/repo`
     prompt: Option<String>,
+
+    /// Target repository directory (defaults to current directory)
+    #[arg(short = 'd', long = "dir", default_value = ".")]
+    dir: PathBuf,
 
     /// Run only a single slice instead of looping until done or quota exhausted
     #[arg(long)]
@@ -93,6 +104,38 @@ enum Commands {
 
     /// Run one or more bounded, quota-gated agy work slices with circuit breaker & git hygiene
     Run(Box<RunArgs>),
+
+    /// Antigravity PreInvocation lifecycle hook (reads JSON on stdin, emits hook JSON on stdout)
+    Hook {
+        #[arg(long, default_value_t = 0.20)]
+        yellow: f64,
+        #[arg(long, default_value_t = 0.08)]
+        red: f64,
+        #[arg(long, default_value_t = 120)]
+        resume_buffer_secs: i64,
+        #[arg(long, default_value_t = 60)]
+        cache_ttl_secs: u64,
+        #[arg(long, default_value_t = 2)]
+        red_grace_turns: u32,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "agy")]
+        agy_bin: String,
+    },
+
+    /// Install the global /quotanap skill and PreInvocation hook for Antigravity IDE/App/CLI
+    InstallIde {
+        /// Skip registering the PreInvocation hook in ~/.gemini/config/hooks.json
+        #[arg(long)]
+        no_hook: bool,
+        #[arg(long, default_value_t = 2)]
+        red_grace_turns: u32,
+        #[arg(long, default_value_t = 60)]
+        cache_ttl_secs: u64,
+    },
+
+    /// Remove the global /quotanap skill and PreInvocation hook from ~/.gemini/config
+    UninstallIde,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -141,10 +184,10 @@ struct RunArgs {
     agy_bin: String,
 }
 
-fn default_run_args(handoff: PathBuf, cli: &Cli) -> RunArgs {
+fn default_run_args(handoff: PathBuf, repo: PathBuf, cli: &Cli) -> RunArgs {
     RunArgs {
         handoff,
-        repo: PathBuf::from("."),
+        repo,
         model: cli.model.clone(),
         fallback_model: cli.fallback_model.clone(),
         mode: "accept-edits".to_string(),
@@ -165,12 +208,12 @@ fn default_run_args(handoff: PathBuf, cli: &Cli) -> RunArgs {
     }
 }
 
-fn find_existing_handoff() -> Option<PathBuf> {
-    let preferred = PathBuf::from(DEFAULT_HANDOFF_REL);
+fn find_existing_handoff(dir: &Path) -> Option<PathBuf> {
+    let preferred = dir.join(DEFAULT_HANDOFF_REL);
     if preferred.exists() {
         return Some(preferred);
     }
-    let fallback = PathBuf::from("handoff.json");
+    let fallback = dir.join("handoff.json");
     if fallback.exists() {
         return Some(fallback);
     }
@@ -201,8 +244,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     let command = match cli.command {
         Some(cmd) => cmd,
         None => {
+            let target_dir = resolve_absolute_path(&cli.dir)?;
             if let Some(prompt) = cli.prompt.clone() {
-                let handoff_path = PathBuf::from(DEFAULT_HANDOFF_REL);
+                let handoff_path = target_dir.join(DEFAULT_HANDOFF_REL);
                 let task_id = git::sanitize_slug(&prompt);
                 let state = HandoffState::new(
                     task_id,
@@ -212,17 +256,19 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     Vec::new(),
                 );
                 state.save_atomic(&handoff_path)?;
-                return run_loop(&default_run_args(handoff_path, &cli)).await;
+                return run_loop(&default_run_args(handoff_path, target_dir, &cli)).await;
             }
-            if let Some(existing) = find_existing_handoff() {
+            if let Some(existing) = find_existing_handoff(&target_dir) {
                 eprintln!(
                     "[quotanap] resuming existing handoff: {}",
                     existing.display()
                 );
-                return run_loop(&default_run_args(existing, &cli)).await;
+                return run_loop(&default_run_args(existing, target_dir, &cli)).await;
             }
             eprintln!(
-                "[quotanap] no active handoff found; showing live quota. Start a task with: quotanap \"your task\""
+                "[quotanap] no active handoff found in {}; showing live quota. Start a task with: quotanap \"your task\" -d {}",
+                target_dir.display(),
+                target_dir.display()
             );
             Commands::Quota {
                 model: cli.model,
@@ -318,6 +364,90 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
 
         Commands::Run(args) => run_loop(&args).await,
+
+        Commands::Hook {
+            yellow,
+            red,
+            resume_buffer_secs,
+            cache_ttl_secs,
+            red_grace_turns,
+            cache_dir,
+            agy_bin,
+        } => {
+            let mut raw = String::new();
+            let _ = std::io::stdin().read_to_string(&mut raw);
+            let input: PreInvocationInput = serde_json::from_str(&raw).unwrap_or_default();
+            let cfg = HookConfig {
+                thresholds: QuotaThresholds {
+                    yellow,
+                    red,
+                    resume_buffer_secs,
+                },
+                cache_ttl_secs,
+                red_grace_turns,
+                agy_bin,
+                cache_dir: cache_dir.unwrap_or_else(default_cache_dir),
+            };
+            let out = run_pre_invocation_hook(&input, &cfg).await;
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::InstallIde {
+            no_hook,
+            red_grace_turns,
+            cache_ttl_secs,
+        } => {
+            let config_dir = default_gemini_config_dir()?;
+            let repo_skill = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("skills")
+                .join("quotanap");
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "quotanap".to_string());
+
+            let (skill_path, hooks_path) = if repo_skill.exists() {
+                install_ide_in_dir(
+                    &config_dir,
+                    Some(&repo_skill),
+                    &exe,
+                    !no_hook,
+                    red_grace_turns,
+                    cache_ttl_secs,
+                )?
+            } else {
+                let dst_dir = config_dir.join("skills").join("quotanap");
+                fs::create_dir_all(&dst_dir)?;
+                fs::write(dst_dir.join("SKILL.md"), EMBEDDED_SKILL_MD)?;
+                let (_, hooks) = install_ide_in_dir(
+                    &config_dir,
+                    None,
+                    &exe,
+                    !no_hook,
+                    red_grace_turns,
+                    cache_ttl_secs,
+                )?;
+                (Some(dst_dir), hooks)
+            };
+
+            if let Some(sp) = skill_path {
+                println!("Installed /quotanap skill: {}", sp.display());
+            }
+            if let Some(hp) = hooks_path {
+                println!(
+                    "Registered PreInvocation hook in: {} (grace={red_grace_turns}, cache_ttl={cache_ttl_secs}s)",
+                    hp.display()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::UninstallIde => {
+            let config_dir = default_gemini_config_dir()?;
+            let (rm_skill, rm_hook) = uninstall_ide_in_dir(&config_dir)?;
+            println!("Uninstall complete: skill_removed={rm_skill}, hook_removed={rm_hook}");
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
