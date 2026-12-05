@@ -1311,3 +1311,95 @@ echo '{{"event":"result","result":{{"conversation_id":"conv-out","status":"SUCCE
         );
     }
 }
+
+#[test]
+fn zero_flag_prompt_creates_handoff_and_schedules_on_red() {
+    let tmp = TempDir::new().unwrap();
+    let fake_agy = write_fake_agy(
+        tmp.path(),
+        r#"
+if [[ "$*" == *"/usage"* ]]; then
+  cat <<'JSON'
+{"conversation_id":"","status":"SUCCESS","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.70,"reset_time":"2026-12-10T00:00:00Z"},{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.04,"reset_time":"2099-01-01T05:00:00Z"}]}]}}}
+JSON
+  exit 0
+fi
+exit 99
+"#,
+    );
+
+    let out = Command::new(bin_path())
+        .current_dir(tmp.path())
+        .args([
+            "Refactor parser cleanly",
+            "--dry-run",
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(tmp.path().join(".quotanap/handoff.json").exists());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "QUOTA_EXHAUSTED");
+    assert_eq!(
+        v["scheduled_unit"],
+        "quotanap-resume-refactor-parser-cleanly.timer"
+    );
+}
+
+#[test]
+fn bare_quotanap_resumes_existing_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let handoff = tmp.path().join(".quotanap/handoff.json");
+    let fake_agy = write_fake_agy(
+        tmp.path(),
+        &format!(
+            r#"
+if [[ "$*" == *"/usage"* ]]; then
+  cat <<'JSON'
+{GREEN_USAGE_JSON}
+JSON
+  exit 0
+fi
+exit 99
+"#
+        ),
+    );
+
+    let init = Command::new(bin_path())
+        .args([
+            "init",
+            "--handoff",
+            handoff.to_str().unwrap(),
+            "--task-id",
+            "resume-me",
+            "--goal",
+            "Finish task",
+            "--next-action",
+            "Step 2",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let out = Command::new(bin_path())
+        .current_dir(tmp.path())
+        .args(["--dry-run", "--agy-bin", fake_agy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "CHECKPOINTED");
+    assert_eq!(v["handoff"]["task_id"], "resume-me");
+}

@@ -4,10 +4,22 @@
 
 ## Quick start
 
-Install the binary into `~/.cargo/bin`:
+Install the binary:
 
 ```bash
 cargo install --path .
+```
+
+Start a task directly from your repo directory (creates `.quotanap/handoff.json`, loops across slices, and schedules a reboot-safe systemd wake timer automatically if quota runs out):
+
+```bash
+quotanap "Refactor parser and add edge-case tests"
+```
+
+Resume an in-progress task in the current directory (or show live quota if no handoff exists):
+
+```bash
+quotanap
 ```
 
 Check current quota without spending tokens:
@@ -16,28 +28,7 @@ Check current quota without spending tokens:
 quotanap quota --json
 ```
 
-Create a v1 `handoff.json` file:
-
-```bash
-quotanap init \
-  --handoff handoff.json \
-  --task-id my-task \
-  --goal "Refactor parser and add property tests" \
-  --next-action "Add unit tests for edge cases in src/parser.rs" \
-  --working-set src/parser.rs
-```
-
-Run bounded slices in a loop and schedule a reboot-safe systemd wake timer if quota runs out:
-
-```bash
-quotanap run \
-  --handoff handoff.json \
-  --repo /path/to/repo \
-  --model gemini-4-neon-medium \
-  --fallback-model claude-sonnet-5-5-medium \
-  --loop \
-  --schedule-systemd
-```
+Pass `--once` to stop after a single slice, `--no-schedule` to skip systemd wake timers, or `--fallback-model claude-sonnet-5-5-medium` to fail over to the other quota group instead of sleeping. For scripted pipelines, `quotanap init` and `quotanap run` expose all low-level flags below.
 
 When a looped run reaches `COMPLETED`, `quotanap` disables and removes the systemd timer and service unit for that `task_id`.
 

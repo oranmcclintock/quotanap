@@ -12,15 +12,45 @@ use quotanap::runner::{RunConfig, WorkerOutcome, run_supervised_turn};
 use quotanap::schema::{HandoffState, SupervisorOutcome};
 use quotanap::wake;
 
+const DEFAULT_HANDOFF_REL: &str = ".quotanap/handoff.json";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "quotanap",
     version,
-    about = "Quota-aware checkpoint-and-sleep supervisor for Antigravity CLI (agy)"
+    about = "Quota-aware checkpoint-and-sleep supervisor for Antigravity CLI (agy)",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    /// Start a task directly in the current repo: `quotanap "Refactor parser and add tests"`
+    prompt: Option<String>,
+
+    /// Run only a single slice instead of looping until done or quota exhausted
+    #[arg(long)]
+    once: bool,
+
+    /// Do not schedule a persistent systemd user timer when quota is exhausted
+    #[arg(long)]
+    no_schedule: bool,
+
+    /// Model to run
+    #[arg(long, default_value = "gemini-4-neon-medium")]
+    model: String,
+
+    /// Optional fallback model in the other quota group when primary hits red
+    #[arg(long)]
+    fallback_model: Option<String>,
+
+    /// Preview quota and planned action without spawning agy or modifying git/systemd
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Override agy binary path
+    #[arg(long, default_value = "agy")]
+    agy_bin: String,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -111,6 +141,42 @@ struct RunArgs {
     agy_bin: String,
 }
 
+fn default_run_args(handoff: PathBuf, cli: &Cli) -> RunArgs {
+    RunArgs {
+        handoff,
+        repo: PathBuf::from("."),
+        model: cli.model.clone(),
+        fallback_model: cli.fallback_model.clone(),
+        mode: "accept-edits".to_string(),
+        yellow: 0.20,
+        red: 0.08,
+        resume_buffer_secs: 120,
+        double_check: false,
+        max_consecutive_errors: 3,
+        max_turn_tokens: None,
+        turn_timeout_secs: 900,
+        allow_main: false,
+        schedule_systemd: !cli.no_schedule,
+        loop_mode: !cli.once,
+        max_slices: 20,
+        cooldown_secs: 2,
+        dry_run: cli.dry_run,
+        agy_bin: cli.agy_bin.clone(),
+    }
+}
+
+fn find_existing_handoff() -> Option<PathBuf> {
+    let preferred = PathBuf::from(DEFAULT_HANDOFF_REL);
+    if preferred.exists() {
+        return Some(preferred);
+    }
+    let fallback = PathBuf::from("handoff.json");
+    if fallback.exists() {
+        return Some(fallback);
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -132,7 +198,46 @@ async fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => {
+            if let Some(prompt) = cli.prompt.clone() {
+                let handoff_path = PathBuf::from(DEFAULT_HANDOFF_REL);
+                let task_id = git::sanitize_slug(&prompt);
+                let state = HandoffState::new(
+                    task_id,
+                    prompt.clone(),
+                    "phase-1".to_string(),
+                    prompt,
+                    Vec::new(),
+                );
+                state.save_atomic(&handoff_path)?;
+                return run_loop(&default_run_args(handoff_path, &cli)).await;
+            }
+            if let Some(existing) = find_existing_handoff() {
+                eprintln!(
+                    "[quotanap] resuming existing handoff: {}",
+                    existing.display()
+                );
+                return run_loop(&default_run_args(existing, &cli)).await;
+            }
+            eprintln!(
+                "[quotanap] no active handoff found; showing live quota. Start a task with: quotanap \"your task\""
+            );
+            Commands::Quota {
+                model: cli.model,
+                fallback_model: cli.fallback_model,
+                yellow: 0.20,
+                red: 0.08,
+                resume_buffer_secs: 120,
+                double_check: false,
+                agy_bin: cli.agy_bin,
+                json: false,
+            }
+        }
+    };
+
+    match command {
         Commands::Quota {
             model,
             fallback_model,
