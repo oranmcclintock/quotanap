@@ -1,23 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Utc};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
 use quotanap::git::{current_branch, ensure_safe_branch, sanitize_slug};
+#[cfg(unix)]
+use quotanap::quota::fetch_usage;
 use quotanap::quota::{
-    ModelGroup, QuotaBucket, QuotaThresholds, QuotaZone, UsageData, compute_resume_at, fetch_usage,
+    ModelGroup, QuotaBucket, QuotaThresholds, QuotaZone, UsageData, compute_resume_at,
     merge_conservative, parse_usage_json,
 };
 use quotanap::runner::{build_prompt, inspect_stream_event};
 use quotanap::schema::{HandoffState, UsageSummary};
-use quotanap::wake::{ResumeCmdSpec, build_resume_cmd, cleanup_systemd_in_dir, render_unit_files};
+use quotanap::wake::{
+    ResumeCmdSpec, build_resume_cmd, cleanup_systemd_in_dir, escape_xml, parse_windows_cmd_tokens,
+    render_launchd_plist_with_offset, render_unit_files, render_windows_task_xml, unescape_xml,
+    windows_escape_arg,
+};
 
 fn zone_rank(z: QuotaZone) -> u8 {
     match z {
@@ -422,6 +428,58 @@ proptest! {
         );
         prop_assert_eq!(flag_value(&cmd, "--agy-bin"), Some(agy_bin.as_str()));
     }
+
+    #[test]
+    fn windows_escape_arg_and_xml_roundtrip(
+        args in prop::collection::vec("[a-zA-Z0-9 _./:\\\\&<>'\"\t\n\r-]{0,30}", 1..8)
+    ) {
+        let normalized: Vec<String> = args
+            .iter()
+            .map(|a| a.replace(['\r', '\n'], " "))
+            .collect();
+        let joined = normalized
+            .iter()
+            .map(|a| windows_escape_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let xml_roundtrip = unescape_xml(&escape_xml(&joined));
+        let parsed = parse_windows_cmd_tokens(&xml_roundtrip);
+        prop_assert_eq!(parsed, normalized);
+    }
+
+    #[test]
+    fn launchd_plist_and_windows_task_xml_block_tag_injection(
+        task_suffix in "[a-zA-Z0-9 &<>\"'\\\\/\n\r-]{0,20}",
+        arg_middle in "[a-zA-Z0-9 &<>\"'\\\\/\n\r-]{0,25}",
+    ) {
+        let task_id = format!("task-{task_suffix}--<EvilTag/>");
+        let utc_dt = DateTime::<Utc>::from_timestamp(1_900_000_000, 0).unwrap();
+        let fixed_dt = utc_dt.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
+        let cmd = vec![
+            r"C:\bin\quotanap.exe".to_string(),
+            "run".to_string(),
+            "--handoff".to_string(),
+            format!("/tmp/{arg_middle}/</string><Evil/>"),
+            "--repo".to_string(),
+            format!("/tmp/repo-{arg_middle}"),
+        ];
+
+        let plist = render_launchd_plist_with_offset(&task_id, fixed_dt, &cmd);
+        prop_assert_eq!(plist.matches("<plist ").count(), 1);
+        prop_assert_eq!(plist.matches("</plist>").count(), 1);
+        prop_assert!(!plist.contains("<EvilTag"));
+        prop_assert!(!plist.contains("<Evil/>"));
+        prop_assert!(plist.contains("<key>StartCalendarInterval</key>"));
+        prop_assert!(!plist.contains("<key>Year</key>"));
+        prop_assert!(!plist.contains("<key>Second</key>"));
+
+        let win_xml = render_windows_task_xml(&task_id, utc_dt, &cmd);
+        prop_assert_eq!(win_xml.matches("<Task ").count(), 1);
+        prop_assert_eq!(win_xml.matches("</Task>").count(), 1);
+        prop_assert!(!win_xml.contains("<EvilTag"));
+        prop_assert!(!win_xml.contains("<Evil/>"));
+        prop_assert!(win_xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+    }
 }
 
 #[test]
@@ -495,14 +553,26 @@ fn save_atomic_validation_failure_leaves_no_tmp_files() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn fetch_usage_times_out_and_kills_hung_child() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = TempDir::new().unwrap();
     let script = tmp.path().join("hung-agy.sh");
-    fs::write(&script, "#!/usr/bin/env bash\nsleep 30\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
+    let tmp_script = tmp
+        .path()
+        .join(format!(".hung-agy.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_script).unwrap();
+        f.write_all(b"#!/usr/bin/env bash\nsleep 30\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut perms = fs::metadata(&tmp_script).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    fs::set_permissions(&tmp_script, perms).unwrap();
+    fs::rename(&tmp_script, &script).unwrap();
+    tokio::time::sleep(StdDuration::from_millis(5)).await;
 
     let start = Instant::now();
     let res = fetch_usage(script.to_str().unwrap(), 1, false).await;

@@ -1,3 +1,8 @@
+#[cfg(test)]
+use std::ffi::OsStr;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -117,6 +122,7 @@ pub struct QuotaBucket {
     pub name: String,
     pub window: String,
     pub remaining_fraction: f64,
+    #[serde(default)]
     pub reset_time: String,
 }
 
@@ -281,18 +287,118 @@ pub async fn fetch_usage(
     Ok(merge_conservative(first, second))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageRetryPolicy {
+    /// Total attempts including the initial try (clamped to >= 1).
+    pub max_attempts: u32,
+    /// Initial backoff delay after the 1st failed attempt (doubles each retry).
+    pub base_backoff: Duration,
+    /// Upper bound for backoff sleep between retries.
+    pub max_backoff: Duration,
+}
+
+impl Default for UsageRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Computes exponential backoff `base_delay * 2^(failed_attempt - 1)` capped at `max_delay`.
+pub fn compute_retry_backoff(
+    base_delay: Duration,
+    failed_attempt: u32,
+    max_delay: Duration,
+) -> Duration {
+    if failed_attempt == 0 || base_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let shift = failed_attempt.saturating_sub(1).min(20);
+    let mult = 1u128 << shift;
+    let delay_ms = base_delay
+        .as_millis()
+        .saturating_mul(mult)
+        .min(max_delay.as_millis());
+    Duration::from_millis(delay_ms.min(u64::MAX as u128) as u64)
+}
+
+pub async fn retry_with_backoff<F, Fut>(policy: UsageRetryPolicy, mut op: F) -> Result<UsageData>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<UsageData>>,
+{
+    let total_attempts = policy.max_attempts.max(1);
+    for attempt in 1..=total_attempts {
+        match op(attempt).await {
+            Ok(data) => return Ok(data),
+            Err(err) if attempt < total_attempts => {
+                let delay = compute_retry_backoff(policy.base_backoff, attempt, policy.max_backoff);
+                eprintln!(
+                    "[quotanap] /usage poll attempt {attempt}/{total_attempts} failed ({err:#}); retrying in {}ms",
+                    delay.as_millis()
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(err) => {
+                return Err(err.context(format!(
+                    "agy /usage poll failed after {total_attempts} attempt(s)"
+                )));
+            }
+        }
+    }
+    unreachable!("total_attempts >= 1 guarantees return inside loop")
+}
+
+pub async fn fetch_usage_with_retry(
+    agy_bin: &str,
+    timeout_secs: u64,
+    double_check: bool,
+    policy: UsageRetryPolicy,
+) -> Result<UsageData> {
+    retry_with_backoff(policy, |_| fetch_usage(agy_bin, timeout_secs, double_check)).await
+}
+
+pub fn build_usage_poll_args(timeout_secs: u64) -> Vec<String> {
+    let effective_timeout = timeout_secs.max(1);
+    vec![
+        "-p".to_string(),
+        "/usage".to_string(),
+        "--output-format".to_string(),
+        "json".to_string(),
+        "--print-timeout".to_string(),
+        format!("{effective_timeout}s"),
+    ]
+}
+
+pub fn resolve_binary(bin: &str) -> PathBuf {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    which::which(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_binary_in(bin: &str, path_env: Option<&OsStr>, cwd: &Path) -> PathBuf {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
+    which::which_in(trimmed, path_env, cwd).unwrap_or_else(|_| PathBuf::from(trimmed))
+}
+
 async fn poll_once(agy_bin: &str, timeout_secs: u64) -> Result<UsageData> {
     let effective_timeout = timeout_secs.max(1);
-    let child = Command::new(agy_bin)
+    let resolved_bin = resolve_binary(agy_bin);
+    let args = build_usage_poll_args(effective_timeout);
+    let child = Command::new(&resolved_bin)
         .env("QUOTANAP_MANAGED", "1")
-        .args([
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--print-timeout",
-            &format!("{effective_timeout}s"),
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -472,5 +578,148 @@ mod tests {
             .with_timezone(&Utc);
         let resume = compute_resume_at("1970-01-01T00:00:00Z", "5h", now, 120);
         assert_eq!(resume.to_rfc3339(), "2026-12-05T07:02:00+00:00");
+    }
+
+    #[test]
+    fn build_usage_poll_args_never_passes_agent_or_system_prompt_append() {
+        let args = build_usage_poll_args(20);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "/usage",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                "20s"
+            ]
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--agent" || a.starts_with("--agent="))
+        );
+        assert!(!args.iter().any(|a| a.contains("systemPrompt")));
+    }
+
+    #[test]
+    fn compute_retry_backoff_doubles_caps_and_handles_zero() {
+        let base = Duration::from_secs(2);
+        let cap = Duration::from_secs(30);
+        assert_eq!(compute_retry_backoff(base, 0, cap), Duration::ZERO);
+        assert_eq!(compute_retry_backoff(base, 1, cap), Duration::from_secs(2));
+        assert_eq!(compute_retry_backoff(base, 2, cap), Duration::from_secs(4));
+        assert_eq!(compute_retry_backoff(base, 3, cap), Duration::from_secs(8));
+        assert_eq!(compute_retry_backoff(base, 4, cap), Duration::from_secs(16));
+        assert_eq!(compute_retry_backoff(base, 5, cap), Duration::from_secs(30));
+        assert_eq!(
+            compute_retry_backoff(base, 25, cap),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            compute_retry_backoff(Duration::ZERO, 2, cap),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_with_backoff_recovers_after_transient_failures() {
+        let mut attempts = Vec::new();
+        let start = tokio::time::Instant::now();
+        let policy = UsageRetryPolicy::default();
+        let sample: UsageData = parse_usage_json(SAMPLE_USAGE_JSON).unwrap();
+
+        let result = retry_with_backoff(policy, |attempt| {
+            attempts.push((attempt, start.elapsed()));
+            let ok_data = sample.clone();
+            async move {
+                if attempt < 3 {
+                    anyhow::bail!("transient timeout on attempt {attempt}");
+                }
+                Ok(ok_data)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result.groups.len(), 2);
+        assert_eq!(
+            attempts,
+            vec![
+                (1, Duration::from_secs(0)),
+                (2, Duration::from_secs(2)),
+                (3, Duration::from_secs(6)),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_with_backoff_fails_after_exhausting_attempts() {
+        let mut attempts = Vec::new();
+        let start = tokio::time::Instant::now();
+        let policy = UsageRetryPolicy {
+            max_attempts: 3,
+            base_backoff: Duration::from_secs(2),
+            max_backoff: Duration::from_secs(30),
+        };
+
+        let err = retry_with_backoff(policy, |attempt| {
+            attempts.push((attempt, start.elapsed()));
+            async move { anyhow::bail!("poll timeout") }
+        })
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("agy /usage poll failed after 3 attempt(s)"),
+            "{msg}"
+        );
+        assert!(msg.contains("poll timeout"), "{msg}");
+        assert_eq!(
+            attempts,
+            vec![
+                (1, Duration::from_secs(0)),
+                (2, Duration::from_secs(2)),
+                (3, Duration::from_secs(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_binary_resolves_path_executable_and_falls_back_on_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        #[cfg(unix)]
+        let expected = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin_dir.join("mock-agy");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+
+        #[cfg(windows)]
+        let expected = {
+            let p = bin_dir.join("mock-agy.cmd");
+            std::fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+            p
+        };
+
+        let path_val = std::env::join_paths([&bin_dir]).unwrap();
+        let resolved = resolve_binary_in("mock-agy", Some(path_val.as_os_str()), tmp.path());
+        assert_eq!(resolved, expected);
+
+        let fallback = resolve_binary_in(
+            "/nonexistent/quotanap-missing-agy",
+            Some(path_val.as_os_str()),
+            tmp.path(),
+        );
+        assert_eq!(fallback, PathBuf::from("/nonexistent/quotanap-missing-agy"));
+        assert_eq!(resolve_binary("   "), PathBuf::new());
     }
 }
