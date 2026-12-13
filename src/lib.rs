@@ -1,6 +1,11 @@
+pub mod config;
 pub mod git;
 pub mod hook;
+pub mod ipc;
 pub mod quota;
 pub mod runner;
 pub mod schema;
+pub mod telemetry;
+pub mod tui;
 pub mod wake;
+pub mod watcher;

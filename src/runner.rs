@@ -3,7 +3,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
+#[cfg(unix)]
 use nix::unistd::Pid;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -17,6 +19,7 @@ pub struct RunConfig {
     pub agy_bin: String,
     pub model: String,
     pub mode: String,
+    pub dangerously_skip_permissions: bool,
     pub repo_dir: PathBuf,
     pub handoff_path: PathBuf,
     pub zone: QuotaZone,
@@ -82,22 +85,48 @@ pub fn build_prompt(handoff: &HandoffState, handoff_path: &Path, zone: QuotaZone
     )
 }
 
-pub async fn run_supervised_turn(cfg: &RunConfig, handoff: &HandoffState) -> Result<WorkerOutcome> {
-    let prompt = build_prompt(handoff, &cfg.handoff_path, cfg.zone);
+pub fn build_run_args(cfg: &RunConfig, prompt: &str) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        prompt.to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--mode".to_string(),
+        cfg.mode.clone(),
+        "--model".to_string(),
+        cfg.model.clone(),
+    ];
+    if cfg.dangerously_skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+    args
+}
 
-    let mut cmd = Command::new(&cfg.agy_bin);
+pub fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+pub fn sanitize_prompt_for_batch_shim(prompt: &str) -> String {
+    prompt.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+pub async fn run_supervised_turn(cfg: &RunConfig, handoff: &HandoffState) -> Result<WorkerOutcome> {
+    let resolved_bin = crate::quota::resolve_binary(&cfg.agy_bin);
+    let prompt = build_prompt(handoff, &cfg.handoff_path, cfg.zone);
+    #[cfg(windows)]
+    let prompt = if is_windows_batch_script(&resolved_bin) {
+        sanitize_prompt_for_batch_shim(&prompt)
+    } else {
+        prompt
+    };
+    let args = build_run_args(cfg, &prompt);
+
+    let mut cmd = Command::new(&resolved_bin);
     cmd.env("QUOTANAP_MANAGED", "1")
         .current_dir(&cfg.repo_dir)
-        .args([
-            "-p",
-            &prompt,
-            "--output-format",
-            "stream-json",
-            "--mode",
-            &cfg.mode,
-            "--model",
-            &cfg.model,
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -241,14 +270,107 @@ pub fn inspect_stream_event(
 }
 
 async fn terminate_gracefully(child: &mut Child) {
-    if let Some(pid) = child.id() {
-        let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
-    }
-    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
-        Ok(_) => {}
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGINT);
         }
+        match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_run_args_never_passes_agent_or_system_prompt_append() {
+        let cfg = RunConfig {
+            agy_bin: "agy".to_string(),
+            model: "gemini-4-neon-medium".to_string(),
+            mode: "accept-edits".to_string(),
+            dangerously_skip_permissions: true,
+            repo_dir: PathBuf::from("/tmp/repo"),
+            handoff_path: PathBuf::from("/tmp/repo/.quotanap/handoff.json"),
+            zone: QuotaZone::Green,
+            max_consecutive_errors: 3,
+            max_turn_tokens: None,
+            turn_timeout: Duration::from_secs(60),
+        };
+        let args = build_run_args(&cfg, "finish next action");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "--agent" || a.starts_with("--agent="))
+        );
+        assert!(!args.iter().any(|a| a.contains("systemPrompt")));
+        assert!(!args.iter().any(|a| a == "--permission-mode"
+            || a.starts_with("--permission-mode=")
+            || a == "--allow-all-tools"));
+    }
+
+    #[test]
+    fn build_run_args_respects_dangerously_skip_permissions_flag() {
+        let mut cfg = RunConfig {
+            agy_bin: "agy".to_string(),
+            model: "gemini-4-neon-medium".to_string(),
+            mode: "accept-edits".to_string(),
+            dangerously_skip_permissions: true,
+            repo_dir: PathBuf::from("/tmp/repo"),
+            handoff_path: PathBuf::from("/tmp/repo/.quotanap/handoff.json"),
+            zone: QuotaZone::Green,
+            max_consecutive_errors: 3,
+            max_turn_tokens: None,
+            turn_timeout: Duration::from_secs(60),
+        };
+
+        let enabled = build_run_args(&cfg, "do step");
+        assert!(enabled.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!enabled.contains(&"--permission-mode".to_string()));
+        assert!(!enabled.contains(&"--allow-all-tools".to_string()));
+
+        cfg.dangerously_skip_permissions = false;
+        let disabled = build_run_args(&cfg, "do step");
+        assert!(!disabled.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!disabled.contains(&"--permission-mode".to_string()));
+        assert!(!disabled.contains(&"--allow-all-tools".to_string()));
+    }
+
+    #[test]
+    fn build_prompt_has_zero_zone_constraint_in_green() {
+        let h = HandoffState::new(
+            "task-1".to_string(),
+            "Goal".to_string(),
+            "impl".to_string(),
+            "Do step".to_string(),
+            vec!["src/lib.rs".to_string()],
+        );
+        let p_green = build_prompt(&h, Path::new(".quotanap/handoff.json"), QuotaZone::Green);
+        assert!(!p_green.contains("QUOTA CONSTRAINT"));
+        let p_yellow = build_prompt(&h, Path::new(".quotanap/handoff.json"), QuotaZone::Yellow);
+        assert!(p_yellow.contains("QUOTA CONSTRAINT (YELLOW ZONE)"));
+    }
+
+    #[test]
+    fn windows_batch_script_detection_and_newline_collapse() {
+        assert!(is_windows_batch_script(Path::new("C:\\bin\\agy.cmd")));
+        assert!(is_windows_batch_script(Path::new("C:\\bin\\AGY.BAT")));
+        assert!(!is_windows_batch_script(Path::new("C:\\bin\\agy.exe")));
+        assert!(!is_windows_batch_script(Path::new("/usr/local/bin/agy")));
+
+        let collapsed = sanitize_prompt_for_batch_shim("line1\r\nline2\nline3\rline4");
+        assert_eq!(collapsed, "line1 line2 line3 line4");
+        assert!(!collapsed.contains(['\r', '\n']));
     }
 }

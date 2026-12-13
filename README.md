@@ -1,93 +1,78 @@
 # quotanap
 
-`quotanap` runs Antigravity CLI (`agy`) tasks in bounded slices with pre-flight quota checks, stream monitoring, and git checkpoints. Before starting a turn, it polls `agy -p "/usage" --output-format json` (zero tokens) and evaluates both the `5h` and `weekly` buckets for the target model group. When the primary group drops into the red zone, it can fail over to a fallback model or write a `Persistent=true` systemd user timer under `~/.config/systemd/user/quotanap-resume-<task>.{service,timer}` to resume after the reset window. During a turn, it watches the `stream-json` event stream and terminates the worker (`SIGINT`, then `SIGKILL` after 3 seconds) on repeated tool failures, token caps, or timeouts, stashing uncommitted work if the target directory is a git repository. After a clean turn, it saves `handoff.json` atomically, switches away from `main` or `master` to `wip/quotanap-<task_id>` unless `--allow-main` is set, commits the checkpoint, and prints one JSON `SupervisorOutcome` line to stdout.
+[![CI](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml/badge.svg)](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml)
 
-## Quick start
+A small Rust CLI + TUI I built to stop Antigravity (`agy` / IDE / App) sessions from hitting 0% quota mid-refactor and losing all their context.
 
-Install the binary:
+<!-- 15s vhs demo gif goes here:
+![quotanap demo](assets/demo.gif)
+-->
 
-```bash
-cargo install --path .
+I got tired of kicking off a long agent run, coming back to a dead session at 0%, and having to re-explain everything. `quotanap` sits in a second terminal watching your repo. Before your 5h or weekly limit runs out (or if a heavy Carbon turn starts burning too fast), it hooks into the IDE, tells the agent to dump its state into `.quotanap/handoff.json`, commits the WIP changes to a branch, and sets an OS timer to resume once quota resets.
+
+## Why it's safe to leave running
+
+- **Fail-open hooks (~3.6ms p95):** Hooks (`PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows). If a repo isn't watched or anything errors out, they immediately return `{}` with exit `0` so they never break your IDE.
+- **0-token polling:** Uses `agy -p "/usage" --output-format json` (costs 0 tokens) with a 5s poll floor and exponential backoff on network errors. No extra LLM API calls.
+- **Weekly & Carbon burn guards:** Trips Red if a single session burns `15.0%` of your weekly pool (`--max-session-weekly-pct`) even when 5h is still Green. Also tracks rolling burn velocity (`75.0%/hr` default, `45.0%/hr` for Carbon (heavy model), `120s` min sample window) and single-turn spikes (`8.0%` drop, `2.5x` dynamic Red floor) so one massive turn can't wipe the bucket before the 2-turn checkpoint grace window fires.
+- **No `--agent` or prompt cache thrashing:** Never passes `--agent` or `systemPrompt.append`, never touches prompts while Green, and only warns once in Yellow.
+
+## Install & quick start
+
+Requires the Antigravity `agy` CLI installed and logged in on `PATH` (plus `git` for WIP commits).
+
+### Linux / macOS
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.sh | sh
 ```
 
-Start a task directly (creates `.quotanap/handoff.json`, loops across slices, and schedules a reboot-safe systemd wake timer automatically if quota runs out):
+Or build from source:
 
-```bash
-quotanap "Refactor parser and add edge-case tests" -d /path/to/repo
+```sh
+cargo install --git https://github.com/oranmcclintock/quotanap --locked
 ```
 
-Resume an in-progress task (omit `-d` to use the current directory; prints live quota if no handoff exists):
+Then wire up the hooks, `/quotanap` skill, and `.quotanap/config.toml` in your repo and start watching:
 
-```bash
+```sh
+quotanap init
 quotanap -d /path/to/repo
 ```
 
-Install the global `/quotanap` skill and `PreInvocation` quota guardrail hook for Antigravity IDE, Antigravity App, and `agy` CLI:
+### Windows (PowerShell)
 
-```bash
-quotanap install-ide
+```powershell
+irm https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.ps1 | iex
 ```
 
-Once installed, any interactive IDE or App workflow gets a cached `PreInvocation` check (60-second local cache, `<5ms` on cache hits): it warns once in the yellow zone, injects a checkpoint-and-stop instruction on the first red-zone turn with a 2-turn grace window to write `.quotanap/handoff.json` and commit, and hard-terminates if execution keeps burning tokens past the grace window. Type `/quotanap` in a fresh IDE chat after quota resets to resume from `.quotanap/handoff.json`. Remove both anytime with `quotanap uninstall-ide`.
+Or build from source (`cargo install --git https://github.com/oranmcclintock/quotanap --locked`), then:
 
-Check current quota without spending tokens:
+```powershell
+quotanap init
+quotanap -d C:\path\to\repo
+```
 
-```bash
+## Headless runs
+
+You can also run a task headlessly in bounded slices — it auto-commits to `wip/quotanap-<task_id>` and schedules a native wake timer (`systemd --user`, `launchd`, or Windows Task Scheduler) when quota runs out. Headless slices pass `--dangerously-skip-permissions` to `agy` by default so unattended runs don't stall on prompts; pass `--no-skip-permissions` to disable it.
+
+```sh
+quotanap "Refactor parser and add edge-case tests" -d /path/to/repo
+quotanap --resume -d /path/to/repo
 quotanap quota --json
 ```
 
-Pass `--once` to stop after a single slice, `--no-schedule` to skip systemd wake timers, or `--fallback-model claude-sonnet-5-5-medium` to fail over to the other quota group instead of sleeping. For scripted pipelines, `quotanap init` and `quotanap run` expose all low-level flags below.
+## How it works
 
-When a looped run reaches `COMPLETED`, `quotanap` disables and removes the systemd timer and service unit for that `task_id`.
+1. **Watcher + TUI (`quotanap -d <repo>`):** Holds quota state, burn-rate telemetry, and the local IPC server. Hotkeys: `c` (checkpoint now), `p` (poll now), `q` (detach). Use `--plain` for scrolling logs or `quotanap control -d <repo> {checkpoint|poll|status|detach}` from scripts.
+2. **IDE hooks (`quotanap hook <event>`):** `quotanap init` backs up `~/.gemini/config/hooks.json` to `hooks.json.bak` and merges the 4 hooks without touching your existing ones.
+3. **Config precedence:** built-in defaults -> `~/.config/quotanap/config.toml` (or `%APPDATA%\quotanap\config.toml`) -> `.quotanap/config.toml` -> CLI flags. You can also set an optional `on_checkpoint_cmd` in `.quotanap/config.toml` to run a detached post-checkpoint command or failover hook (receives `QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR`).
 
-## CLI flags
+## What's next
 
-The `quota` and `run` subcommands accept the following options.
+See [ROADMAP.md](ROADMAP.md) for what's planned for v0.2.0.
 
-| Flag | Default | Subcommand | Description |
-| --- | --- | --- | --- |
-| `--yellow` | `0.20` | `quota`, `run` | Remaining quota fraction at or below which a model group enters the yellow zone. Must be within `[0.0, 1.0]` and greater than or equal to `--red`. |
-| `--red` | `0.08` | `quota`, `run` | Remaining quota fraction below which a model group enters the red zone. Must be within `[0.0, 1.0]` and less than or equal to `--yellow`. |
-| `--resume-buffer-secs` | `120` | `quota`, `run` | Extra seconds added after the reported quota reset timestamp when computing `resume_at`. Must be non-negative. |
-| `--double-check` | `false` | `quota`, `run` | Polls `/usage` twice and takes the more conservative reading to guard against transient or sentinel timestamps. |
-| `--fallback-model` | none | `quota`, `run` | Secondary model to use when the primary model group is in the red zone. |
-| `--max-consecutive-errors` | `3` | `run` | Consecutive tool error events allowed before the circuit breaker stops the worker. |
-| `--max-turn-tokens` | none | `run` | Maximum total tokens allowed in a single worker turn before the circuit breaker trips. |
-| `--turn-timeout-secs` | `900` | `run` | Wall-clock timeout in seconds for a single worker turn. |
-| `--max-slices` | `20` | `run` | Maximum slices to execute per invocation when `--loop` is active. Must be at least `1`. |
-| `--cooldown-secs` | `2` | `run` | Seconds to sleep between checkpointed slices in `--loop` mode. |
-| `--allow-main` | `false` | `run` | Allows running and committing directly on `main` or `master` instead of creating `wip/quotanap-<task_id>`. |
-| `--dry-run` | `false` | `run` | Runs quota checks and reports the planned outcome or timer unit name without spawning `agy`, modifying git, or writing systemd units. |
+## License
 
-Additional flags: `--handoff` (default `handoff.json`), `--repo` (default `.`), `--model` (default `gemini-4-neon-medium`), `--mode` (default `accept-edits`), `--agy-bin` (default `agy`), `--loop`, `--schedule-systemd`, and `quota --json`.
-
-## Handoff schema
-
-`handoff.json` uses schema version `1`. Both the supervisor and the `agy` worker read and write this file atomically.
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `version` | integer | yes (defaults to `1`) | Schema version. Must equal `1`. |
-| `task_id` | string | yes | Non-empty task identifier used for git branch names and systemd unit names. |
-| `goal` | string | yes | Non-empty description of the overall task objective. |
-| `current_phase` | string | yes | Current phase label (for example `phase-1`). |
-| `completed_steps` | array of strings | no (defaults to `[]`) | Steps already finished across previous slices. |
-| `working_set` | array of strings | no (defaults to `[]`) | File paths relevant to the current slice. |
-| `next_action` | string | yes when `completed` is `false` | Concrete next step for the worker to execute. |
-| `blockers` | array of strings | no (defaults to `[]`) | Recorded blockers or circuit breaker notes. |
-| `conversation_id` | string or null | no | Last `agy` conversation identifier captured from the event stream. |
-| `last_commit_sha` | string or null | no | Commit SHA produced by the most recent checkpoint commit. |
-| `completed` | boolean | no (defaults to `false`) | Set to `true` when the task is done. |
-| `updated_at` | RFC 3339 timestamp | no (defaults to now) | UTC timestamp of the last update. |
-
-## Supervisor outcomes
-
-`quotanap run` writes one JSON object to stdout tagged with `"status"` in `SCREAMING_SNAKE_CASE`.
-
-| Status | Exit code | Meaning |
-| --- | --- | --- |
-| `COMPLETED` | `0` | The task finished (`handoff.completed == true`). Includes `handoff`, `active_model`, and `usage`. |
-| `CHECKPOINTED` | `0` | A slice completed without finishing the overall task. Includes `handoff`, `active_model`, `active_group`, `remaining_fraction`, and `usage`. |
-| `QUOTA_EXHAUSTED` | `0` | No configured model group has quota above the red threshold. Includes `handoff`, `group`, `constraining_bucket`, `remaining_fraction`, `resume_at`, and optional `scheduled_unit`. |
-| `CIRCUIT_TRIPPED` | `0` | The stream monitor aborted the worker due to repeated tool errors, a token cap, or a timeout. Includes `reason`, `handoff`, and optional `stash_ref`. |
-| `FAILED` | `1` | An unrecoverable error occurred (invalid flags, missing handoff, or non-zero worker exit). Includes `error` and optional `exit_code`. |
+MIT — see [LICENSE](LICENSE).

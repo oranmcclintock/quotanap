@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::ipc::{self, HookEventKind, IpcRequest};
 use crate::quota::{
     QuotaThresholds, QuotaZone, UsageData, evaluate_group, fetch_usage, model_to_group_name,
 };
@@ -30,6 +31,66 @@ pub struct PreInvocationInput {
     pub invocation_num: u32,
     #[serde(default)]
     pub hook_event_name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HookPayload {
+    #[serde(default, alias = "conversation_id")]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default, alias = "workspace_paths")]
+    pub workspace_paths: Vec<String>,
+    #[serde(default, alias = "model_name")]
+    pub model_name: String,
+    #[serde(default, alias = "hook_event_name")]
+    pub hook_event_name: String,
+    #[serde(
+        default,
+        alias = "invocation_num",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub invocation_num: Option<u32>,
+    #[serde(default, alias = "step_idx", skip_serializing_if = "Option::is_none")]
+    pub step_idx: Option<u32>,
+    #[serde(default, alias = "tool_call", skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+    #[serde(
+        default,
+        alias = "toolResult",
+        alias = "tool_result",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub result: Option<Value>,
+    #[serde(
+        default,
+        alias = "execution_num",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub execution_num: Option<u32>,
+    #[serde(
+        default,
+        alias = "termination_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub termination_reason: Option<String>,
+    #[serde(default, alias = "fully_idle", skip_serializing_if = "Option::is_none")]
+    pub fully_idle: Option<bool>,
+    #[serde(
+        default,
+        alias = "continuation_active",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub continuation_active: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+pub fn is_managed_env() -> bool {
+    std::env::var_os(MANAGED_ENV_VAR).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -74,8 +135,17 @@ pub fn default_cache_dir() -> PathBuf {
 }
 
 pub fn default_gemini_config_dir() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".gemini").join("config"))
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".gemini").join("config"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        return Ok(PathBuf::from(profile).join(".gemini").join("config"));
+    }
+    anyhow::bail!("HOME (or USERPROFILE on Windows) environment variable is not set")
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -156,7 +226,7 @@ fn save_hook_state(cache_dir: &Path, store: &mut HookStateStore) {
     let _ = write_json_atomic(&path, store);
 }
 
-fn inject_system_message(msg: &str) -> Value {
+pub fn inject_system_message(msg: &str) -> Value {
     json!({
         "injectSteps": [
             {
@@ -168,10 +238,94 @@ fn inject_system_message(msg: &str) -> Value {
     })
 }
 
+pub fn terminate_hook_response(user_message: &str) -> Value {
+    json!({
+        "injectSteps": [
+            {
+                "errorMessage": {
+                    "userMessage": user_message
+                }
+            }
+        ],
+        "terminationBehavior": "terminate"
+    })
+}
+
+/// Resolves the lifecycle event kind using explicit `--event` flag, then `hookEventName`,
+/// then payload shape (`toolCall` => `PostToolUse`, `terminationReason`/`executionNum` => `Stop`,
+/// else `PreInvocation`).
+pub fn resolve_hook_event(explicit: Option<HookEventKind>, payload: &HookPayload) -> HookEventKind {
+    if let Some(ev) = explicit {
+        return ev;
+    }
+    if let Ok(ev) = payload.hook_event_name.trim().parse::<HookEventKind>() {
+        return ev;
+    }
+    if payload.tool_call.is_some() {
+        return HookEventKind::PostToolUse;
+    }
+    if payload
+        .termination_reason
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || payload.execution_num.is_some()
+    {
+        return HookEventKind::Stop;
+    }
+    HookEventKind::PreInvocation
+}
+
+/// Executes the synchronous `quotanap hook` dispatcher without starting Tokio or spawning `agy`.
+/// Always fails open (`{}`) on `QUOTANAP_MANAGED`, malformed stdin, unwatched repos, or IPC errors.
+pub fn run_hook_sync(
+    raw_stdin: &str,
+    explicit_event: Option<HookEventKind>,
+    runtime_dir_override: Option<&Path>,
+) -> Value {
+    if is_managed_env() {
+        return json!({});
+    }
+
+    let runtime_dir = ipc::resolve_runtime_dir(runtime_dir_override);
+    if !crate::ipc::has_any_watcher_socket(&runtime_dir) {
+        return json!({});
+    }
+
+    let payload: HookPayload = if raw_stdin.trim().is_empty() {
+        HookPayload::default()
+    } else {
+        match serde_json::from_str(raw_stdin) {
+            Ok(parsed) => parsed,
+            Err(_) => return json!({}),
+        }
+    };
+
+    let Some(socket_path) =
+        ipc::discover_watcher_socket(&runtime_dir, Some(&payload.cwd), &payload.workspace_paths)
+    else {
+        return json!({});
+    };
+
+    let event = resolve_hook_event(explicit_event, &payload);
+    let payload_value = match serde_json::to_value(&payload) {
+        Ok(v) => v,
+        Err(_) => return json!({}),
+    };
+    let request = IpcRequest::Hook {
+        event,
+        payload: payload_value,
+    };
+
+    match ipc::query_watcher_sync(&socket_path, &request, ipc::DEFAULT_IPC_TIMEOUT) {
+        Ok(resp) if resp.is_object() => resp,
+        _ => json!({}),
+    }
+}
+
 /// Evaluates a `PreInvocation` hook payload and returns the JSON object to print to stdout.
 /// Always fails open (`{}`) on errors so a hook issue can never brick an IDE session.
 pub async fn run_pre_invocation_hook(input: &PreInvocationInput, cfg: &HookConfig) -> Value {
-    if std::env::var_os(MANAGED_ENV_VAR).is_some() {
+    if is_managed_env() {
         return json!({});
     }
     evaluate_pre_invocation_inner(input, cfg, Utc::now()).await
@@ -236,8 +390,7 @@ pub async fn evaluate_pre_invocation_inner(
 
     match eval.zone {
         QuotaZone::Green => {
-            if entry.warned_yellow || entry.red_hits > 0 {
-                entry.warned_yellow = false;
+            if entry.red_hits > 0 {
                 entry.red_hits = 0;
                 save_hook_state(&cfg.cache_dir, &mut store);
             }
@@ -276,27 +429,108 @@ pub async fn evaluate_pre_invocation_inner(
             } else if hit <= cfg.red_grace_turns {
                 json!({})
             } else {
-                json!({
-                    "terminationBehavior": "terminate",
-                    "userMessage": format!(
-                        "[quotanap] Hard-stopped session in RED quota zone ({pct:.1}% remaining on {}, resets around {reset}) after grace window to prevent token waste. Resume with `/quotanap` or `quotanap -d <repo>`.",
-                        eval.constraining_bucket
-                    )
-                })
+                let msg = format!(
+                    "[quotanap] Hard-stopped session in RED quota zone ({pct:.1}% remaining on {}, resets around {reset}) after grace window to prevent token waste. Resume with `/quotanap` or `quotanap -d <repo>`.",
+                    eval.constraining_bucket
+                );
+                terminate_hook_response(&msg)
             }
         }
     }
 }
 
-/// Installs the global `/quotanap` skill symlink and (optionally) merges the `PreInvocation`
-/// hook entry into `<config_dir>/hooks.json` without clobbering existing hooks.
+fn format_hook_command_for_platform(
+    exe_path: &str,
+    event: HookEventKind,
+    red_grace_turns: u32,
+    is_windows: bool,
+) -> String {
+    let exe_part = if is_windows {
+        let is_safe_unquoted = !exe_path.is_empty()
+            && exe_path.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '_' | '-')
+            });
+        if is_safe_unquoted {
+            exe_path.to_string()
+        } else {
+            format!("\"{}\"", exe_path.replace('"', "\\\""))
+        }
+    } else {
+        let is_safe_unquoted = !exe_path.is_empty()
+            && exe_path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-'));
+        if is_safe_unquoted {
+            exe_path.to_string()
+        } else {
+            format!("'{}'", exe_path.replace('\'', "'\\''"))
+        }
+    };
+    format!("{exe_part} hook --event {event} --red-grace-turns {red_grace_turns}")
+}
+
+fn format_hook_command(exe_path: &str, event: HookEventKind, red_grace_turns: u32) -> String {
+    format_hook_command_for_platform(exe_path, event, red_grace_turns, cfg!(windows))
+}
+
+#[cfg(not(unix))]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Backs up `<config_dir>/hooks.json` to `<config_dir>/hooks.json.bak` if `hooks.json` exists
+/// and either `hooks.json.bak` does not yet exist or `hooks.json` does not yet contain
+/// `"quotanap"` hooks (so re-running `quotanap init` never clobbers the pre-quotanap backup).
+pub fn backup_hooks_file_if_needed(config_dir: &Path) -> Result<Option<PathBuf>> {
+    let hooks_path = config_dir.join("hooks.json");
+    if !hooks_path.is_file() {
+        return Ok(None);
+    }
+    let bak_path = config_dir.join("hooks.json.bak");
+    let raw = fs::read_to_string(&hooks_path)
+        .with_context(|| format!("failed to read {}", hooks_path.display()))?;
+    let contains_quotanap = if raw.trim().is_empty() {
+        false
+    } else {
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| m.contains_key("quotanap")))
+            .unwrap_or(false)
+    };
+    if !bak_path.exists() || !contains_quotanap {
+        fs::copy(&hooks_path, &bak_path).with_context(|| {
+            format!(
+                "failed to back up {} -> {}",
+                hooks_path.display(),
+                bak_path.display()
+            )
+        })?;
+        return Ok(Some(bak_path));
+    }
+    Ok(None)
+}
+
+/// Installs the global `/quotanap` skill symlink and (optionally) merges the `PreInvocation`,
+/// `PostToolUse`, `PostInvocation`, and `Stop` hook entries under `"quotanap"` in
+/// `<config_dir>/hooks.json` without clobbering existing hooks.
 pub fn install_ide_in_dir(
     config_dir: &Path,
     skill_src: Option<&Path>,
     exe_path: &str,
     install_hook: bool,
     red_grace_turns: u32,
-    cache_ttl_secs: u64,
+    _cache_ttl_secs: u64,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     fs::create_dir_all(config_dir)?;
 
@@ -314,6 +548,9 @@ pub fn install_ide_in_dir(
         #[cfg(unix)]
         std::os::unix::fs::symlink(src, &dst)
             .with_context(|| format!("failed to symlink {} -> {}", src.display(), dst.display()))?;
+        #[cfg(not(unix))]
+        copy_dir_recursive(src, &dst)
+            .with_context(|| format!("failed to copy {} -> {}", src.display(), dst.display()))?;
         Some(dst)
     } else {
         None
@@ -324,22 +561,74 @@ pub fn install_ide_in_dir(
         let mut root: Map<String, Value> = if hooks_path.exists() {
             let raw = fs::read_to_string(&hooks_path)
                 .with_context(|| format!("failed to read {}", hooks_path.display()))?;
-            serde_json::from_str(&raw)
-                .with_context(|| format!("failed to parse existing {}", hooks_path.display()))?
+            if raw.trim().is_empty() {
+                Map::new()
+            } else {
+                let parsed: Value = serde_json::from_str(&raw).with_context(|| {
+                    format!("failed to parse existing {}", hooks_path.display())
+                })?;
+                match parsed {
+                    Value::Null => Map::new(),
+                    Value::Object(map) => map,
+                    other => {
+                        let kind = match other {
+                            Value::Bool(_) => "boolean",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Array(_) => "array",
+                            Value::Null | Value::Object(_) => unreachable!(),
+                        };
+                        anyhow::bail!(
+                            "existing {} must be a JSON object (or null/empty), found {kind}",
+                            hooks_path.display()
+                        );
+                    }
+                }
+            }
         } else {
             Map::new()
         };
 
-        let cmd = format!(
-            "{exe_path} hook --red-grace-turns {red_grace_turns} --cache-ttl-secs {cache_ttl_secs}"
-        );
+        let pre_cmd = format_hook_command(exe_path, HookEventKind::PreInvocation, red_grace_turns);
+        let post_tool_cmd =
+            format_hook_command(exe_path, HookEventKind::PostToolUse, red_grace_turns);
+        let post_inv_cmd =
+            format_hook_command(exe_path, HookEventKind::PostInvocation, red_grace_turns);
+        let stop_cmd = format_hook_command(exe_path, HookEventKind::Stop, red_grace_turns);
+
         root.insert(
             "quotanap".to_string(),
             json!({
                 "PreInvocation": [
                     {
                         "type": "command",
-                        "command": cmd,
+                        "command": pre_cmd,
+                        "timeout": 15
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": post_tool_cmd,
+                                "timeout": 15
+                            }
+                        ]
+                    }
+                ],
+                "PostInvocation": [
+                    {
+                        "type": "command",
+                        "command": post_inv_cmd,
+                        "timeout": 15
+                    }
+                ],
+                "Stop": [
+                    {
+                        "type": "command",
+                        "command": stop_cmd,
                         "timeout": 15
                     }
                 ]
@@ -386,11 +675,18 @@ pub fn uninstall_ide_in_dir(config_dir: &Path) -> Result<(bool, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     fn write_mock_agy(dir: &Path, remaining: f64) -> PathBuf {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
         let p = dir.join("mock-agy.sh");
+        let tmp_p = dir.join(format!(
+            ".mock-agy.{}.{}.tmp",
+            std::process::id(),
+            HOOK_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let body = format!(
             r#"#!/usr/bin/env bash
 cat <<'JSON'
@@ -398,13 +694,20 @@ cat <<'JSON'
 JSON
 "#
         );
-        fs::write(&p, body).unwrap();
-        let mut perms = fs::metadata(&p).unwrap().permissions();
+        {
+            let mut f = fs::File::create(&tmp_p).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = fs::metadata(&tmp_p).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).unwrap();
+        fs::set_permissions(&tmp_p, perms).unwrap();
+        fs::rename(&tmp_p, &p).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
         p
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn yellow_warns_once_and_uses_cache() {
         let tmp = TempDir::new().unwrap();
@@ -436,6 +739,7 @@ JSON
         assert_eq!(second, json!({}));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn red_gives_grace_turns_then_hard_terminates() {
         let tmp = TempDir::new().unwrap();
@@ -476,6 +780,12 @@ JSON
         // Hit 3: hard terminate backstop
         let r3 = evaluate_pre_invocation_inner(&input, &cfg, now).await;
         assert_eq!(r3["terminationBehavior"], "terminate");
+        assert!(r3.get("userMessage").is_none());
+        assert!(
+            r3["injectSteps"][0]["errorMessage"]["userMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Hard-stopped"))
+        );
     }
 
     #[test]
@@ -499,7 +809,31 @@ JSON
         let hooks_val: Value =
             serde_json::from_str(&fs::read_to_string(hooks.unwrap()).unwrap()).unwrap();
         assert!(hooks_val.get("other-hook").is_some());
-        assert!(hooks_val.get("quotanap").is_some());
+
+        let q = &hooks_val["quotanap"];
+        assert_eq!(
+            q["PreInvocation"][0]["command"],
+            "/bin/quotanap hook --event PreInvocation --red-grace-turns 2"
+        );
+        assert_eq!(q["PreInvocation"][0]["type"], "command");
+        assert_eq!(q["PreInvocation"][0]["timeout"], 15);
+
+        assert_eq!(q["PostToolUse"][0]["matcher"], "*");
+        assert_eq!(
+            q["PostToolUse"][0]["hooks"][0]["command"],
+            "/bin/quotanap hook --event PostToolUse --red-grace-turns 2"
+        );
+        assert_eq!(q["PostToolUse"][0]["hooks"][0]["type"], "command");
+        assert_eq!(q["PostToolUse"][0]["hooks"][0]["timeout"], 15);
+
+        assert_eq!(
+            q["PostInvocation"][0]["command"],
+            "/bin/quotanap hook --event PostInvocation --red-grace-turns 2"
+        );
+        assert_eq!(
+            q["Stop"][0]["command"],
+            "/bin/quotanap hook --event Stop --red-grace-turns 2"
+        );
 
         let (rm_skill, rm_hook) = uninstall_ide_in_dir(&cfg_dir).unwrap();
         assert!(rm_skill);
@@ -508,5 +842,392 @@ JSON
             serde_json::from_str(&fs::read_to_string(cfg_dir.join("hooks.json")).unwrap()).unwrap();
         assert!(after.get("other-hook").is_some());
         assert!(after.get("quotanap").is_none());
+    }
+
+    #[test]
+    fn hook_payload_parses_camel_and_snake_case_and_preserves_extra() {
+        let camel = r#"{
+            "conversationId": "c-1",
+            "cwd": "/repo",
+            "workspacePaths": ["/repo", "/repo2"],
+            "modelName": "gemini-4-neon-medium",
+            "hookEventName": "PostToolUse",
+            "invocationNum": 3,
+            "stepIdx": 7,
+            "toolCall": {"name": "bash", "args": {"cmd": "ls"}},
+            "error": {"message": "boom"},
+            "result": {"ok": false},
+            "executionNum": 1,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "continuationActive": false,
+            "customTag": "keep-me"
+        }"#;
+        let p1: HookPayload = serde_json::from_str(camel).unwrap();
+        assert_eq!(p1.conversation_id, "c-1");
+        assert_eq!(p1.workspace_paths, vec!["/repo", "/repo2"]);
+        assert_eq!(p1.step_idx, Some(7));
+        assert_eq!(p1.fully_idle, Some(true));
+        assert_eq!(p1.continuation_active, Some(false));
+        assert_eq!(p1.extra.get("customTag"), Some(&json!("keep-me")));
+
+        let snake = r#"{
+            "conversation_id": "c-2",
+            "workspace_paths": ["/ws"],
+            "model_name": "claude-sonnet",
+            "hook_event_name": "Stop",
+            "invocation_num": 2,
+            "step_idx": 4,
+            "tool_call": {"name": "read"},
+            "tool_result": {"ok": true},
+            "execution_num": 9,
+            "termination_reason": "ERROR",
+            "fully_idle": false,
+            "continuation_active": true
+        }"#;
+        let p2: HookPayload = serde_json::from_str(snake).unwrap();
+        assert_eq!(p2.conversation_id, "c-2");
+        assert_eq!(p2.workspace_paths, vec!["/ws"]);
+        assert_eq!(p2.model_name, "claude-sonnet");
+        assert_eq!(p2.hook_event_name, "Stop");
+        assert_eq!(p2.execution_num, Some(9));
+        assert_eq!(p2.termination_reason.as_deref(), Some("ERROR"));
+        assert!(p2.result.is_some());
+    }
+
+    #[test]
+    fn resolve_hook_event_follows_precedence_rules() {
+        let mut p = HookPayload {
+            hook_event_name: "PostInvocation".to_string(),
+            tool_call: Some(json!({"name": "edit"})),
+            termination_reason: Some("NO_TOOL_CALL".to_string()),
+            ..Default::default()
+        };
+        // 1. Explicit --event wins
+        assert_eq!(
+            resolve_hook_event(Some(HookEventKind::Stop), &p),
+            HookEventKind::Stop
+        );
+        // 2. hookEventName wins over shape
+        assert_eq!(resolve_hook_event(None, &p), HookEventKind::PostInvocation);
+        // 3. toolCall shape wins over Stop shape
+        p.hook_event_name.clear();
+        assert_eq!(resolve_hook_event(None, &p), HookEventKind::PostToolUse);
+        // 4. terminationReason / executionNum -> Stop
+        p.tool_call = None;
+        assert_eq!(resolve_hook_event(None, &p), HookEventKind::Stop);
+        // 5. Fallback -> PreInvocation
+        p.termination_reason = None;
+        assert_eq!(resolve_hook_event(None, &p), HookEventKind::PreInvocation);
+    }
+
+    #[test]
+    fn run_hook_sync_fails_open_on_malformed_json_unwatched_and_stale_socket() {
+        let tmp = TempDir::new().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        // Malformed stdin JSON -> {}
+        assert_eq!(run_hook_sync("{not valid", None, Some(&rt_dir)), json!({}));
+
+        // Unwatched repo -> {}
+        let payload = serde_json::to_string(&json!({
+            "conversationId": "c1",
+            "cwd": repo.display().to_string()
+        }))
+        .unwrap();
+        assert_eq!(run_hook_sync(&payload, None, Some(&rt_dir)), json!({}));
+
+        // Stale socket (ECONNREFUSED after listener drops) -> {}
+        let sock = ipc::watch_socket_path(&rt_dir, &repo);
+        {
+            let mut listener = ipc::LocalIpcListener::bind(&sock).unwrap();
+            listener.do_not_reclaim_on_drop();
+        }
+        assert!(sock.exists());
+        assert_eq!(run_hook_sync(&payload, None, Some(&rt_dir)), json!({}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_ide_quotes_shell_metacharacters_and_passes_sh_execution() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let weird_dir = tmp.path().join("dir'with $pecial space");
+        fs::create_dir_all(&weird_dir).unwrap();
+        let fake_bin = weird_dir.join("quotanap");
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&fake_bin).unwrap();
+            f.write_all(b"#!/usr/bin/env bash\necho '{\"ok\":true}'\n")
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_bin, perms).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let cfg_dir = tmp.path().join("cfg");
+        let (_, hooks_path) =
+            install_ide_in_dir(&cfg_dir, None, fake_bin.to_str().unwrap(), true, 2, 60).unwrap();
+        let hooks_val: Value =
+            serde_json::from_str(&fs::read_to_string(hooks_path.unwrap()).unwrap()).unwrap();
+        let cmd = hooks_val["quotanap"]["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.starts_with('\''), "expected single-quoted exe: {cmd}");
+        assert!(
+            cmd.contains("'\\''"),
+            "expected escaped single quote: {cmd}"
+        );
+
+        let out = std::process::Command::new("bash")
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "quoted command failed under bash -c: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"ok":true}"#
+        );
+    }
+
+    #[test]
+    fn install_ide_handles_empty_null_and_rejects_non_object_hooks_json() {
+        let tmp = TempDir::new().unwrap();
+
+        for (name, seed) in [("empty", ""), ("whitespace", "   \n\t "), ("null", "null")] {
+            let cfg_dir = tmp.path().join(name);
+            fs::create_dir_all(&cfg_dir).unwrap();
+            fs::write(cfg_dir.join("hooks.json"), seed).unwrap();
+
+            let (_, hooks_path) =
+                install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60).unwrap();
+            let v: Value =
+                serde_json::from_str(&fs::read_to_string(hooks_path.unwrap()).unwrap()).unwrap();
+            assert!(v.is_object(), "{name} should recover to object");
+            assert!(
+                v.get("quotanap").is_some(),
+                "{name} should register quotanap"
+            );
+        }
+
+        for (name, seed) in [
+            ("array", "[1, 2]"),
+            ("string", "\"hello\""),
+            ("number", "42"),
+            ("bool", "true"),
+        ] {
+            let cfg_dir = tmp.path().join(name);
+            fs::create_dir_all(&cfg_dir).unwrap();
+            let hooks_path = cfg_dir.join("hooks.json");
+            fs::write(&hooks_path, seed).unwrap();
+
+            let err = install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60)
+                .expect_err("non-object hooks.json must fail");
+            assert!(
+                err.to_string().contains("must be a JSON object"),
+                "unexpected error for {name}: {err:#}"
+            );
+            assert_eq!(
+                fs::read_to_string(&hooks_path).unwrap(),
+                seed,
+                "original {name} hooks.json must not be corrupted"
+            );
+        }
+
+        // Stale broken symlink (or regular file on non-Unix) at skills/quotanap must be replaced cleanly
+        let stale_cfg = tmp.path().join("stale_skill");
+        let skills_dir = stale_cfg.join("skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        let skill_dst = skills_dir.join("quotanap");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path().join("missing-skill-src"), &skill_dst).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&skill_dst, "stale file").unwrap();
+
+        let new_src = tmp.path().join("new-skill-src");
+        fs::create_dir_all(&new_src).unwrap();
+        fs::write(new_src.join("SKILL.md"), "# skill\n").unwrap();
+
+        let (installed_skill, _) =
+            install_ide_in_dir(&stale_cfg, Some(&new_src), "/bin/quotanap", false, 2, 60).unwrap();
+        let installed_path = installed_skill.unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(&installed_path).unwrap(), new_src);
+        #[cfg(not(unix))]
+        assert!(installed_path.join("SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn yellow_oscillating_through_green_warns_at_most_once_per_session() {
+        let tmp = TempDir::new().unwrap();
+        let mock_yellow = write_mock_agy(tmp.path(), 0.15);
+        let cache_dir = tmp.path().join("cache");
+        let cfg = HookConfig {
+            thresholds: QuotaThresholds::default(),
+            cache_ttl_secs: 0,
+            red_grace_turns: 2,
+            agy_bin: mock_yellow.display().to_string(),
+            cache_dir: cache_dir.clone(),
+        };
+        let input = PreInvocationInput {
+            conversation_id: "conv-osc".to_string(),
+            cwd: "/tmp/repo".to_string(),
+            model_name: "gemini-4-neon-medium".to_string(),
+            invocation_num: 1,
+            hook_event_name: "PreInvocation".to_string(),
+        };
+        let t0 = DateTime::parse_from_rfc3339("2026-12-05T13:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let first_yellow = evaluate_pre_invocation_inner(&input, &cfg, t0).await;
+        assert!(first_yellow.get("injectSteps").is_some());
+
+        // Move to Green at t0 + 10s
+        let mock_green = write_mock_agy(tmp.path(), 0.70);
+        let green_cfg = HookConfig {
+            agy_bin: mock_green.display().to_string(),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            evaluate_pre_invocation_inner(&input, &green_cfg, t0 + chrono::Duration::seconds(10))
+                .await,
+            json!({})
+        );
+
+        // Return to Yellow at t0 + 20s -> must NOT re-warn for same conversation
+        let mock_yellow_2 = write_mock_agy(tmp.path(), 0.14);
+        let yellow2_cfg = HookConfig {
+            agy_bin: mock_yellow_2.display().to_string(),
+            ..cfg
+        };
+        assert_eq!(
+            evaluate_pre_invocation_inner(&input, &yellow2_cfg, t0 + chrono::Duration::seconds(20))
+                .await,
+            json!({})
+        );
+
+        // Fresh session still receives its 1x Yellow warning
+        let new_session = PreInvocationInput {
+            conversation_id: "conv-osc-fresh".to_string(),
+            ..input
+        };
+        assert!(
+            evaluate_pre_invocation_inner(
+                &new_session,
+                &yellow2_cfg,
+                t0 + chrono::Duration::seconds(25)
+            )
+            .await
+            .get("injectSteps")
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn backup_hooks_file_if_needed_preserves_pre_quotanap_backup_across_reruns() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_dir = tmp.path().join("gemini-cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Missing hooks.json -> no backup created
+        assert_eq!(backup_hooks_file_if_needed(&cfg_dir).unwrap(), None);
+        assert!(!cfg_dir.join("hooks.json.bak").exists());
+
+        // Pre-existing user hooks.json without quotanap -> backed up
+        let original = r#"{"user-hook":{"Stop":[{"type":"command","command":"echo user"}]}}"#;
+        fs::write(cfg_dir.join("hooks.json"), original).unwrap();
+        let bak = backup_hooks_file_if_needed(&cfg_dir).unwrap().unwrap();
+        assert_eq!(bak, cfg_dir.join("hooks.json.bak"));
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // Merge quotanap hooks, then re-run backup -> must NOT clobber original backup
+        install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60).unwrap();
+        assert_eq!(backup_hooks_file_if_needed(&cfg_dir).unwrap(), None);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), original);
+
+        // If quotanap is uninstalled and user edits hooks.json, next backup captures new pre-quotanap state
+        uninstall_ide_in_dir(&cfg_dir).unwrap();
+        let edited = fs::read_to_string(cfg_dir.join("hooks.json")).unwrap();
+        assert_eq!(
+            backup_hooks_file_if_needed(&cfg_dir).unwrap(),
+            Some(bak.clone())
+        );
+        assert_eq!(fs::read_to_string(&bak).unwrap(), edited);
+    }
+
+    #[test]
+    fn format_hook_command_quotes_windows_and_unix_paths_correctly() {
+        // Standard Windows path with drive letter and backslashes stays unquoted
+        assert_eq!(
+            format_hook_command_for_platform(
+                r"C:\Users\alice\.cargo\bin\quotanap.exe",
+                HookEventKind::PreInvocation,
+                2,
+                true,
+            ),
+            r"C:\Users\alice\.cargo\bin\quotanap.exe hook --event PreInvocation --red-grace-turns 2"
+        );
+
+        // Windows path with spaces uses Windows double quotes (never POSIX single quotes)
+        assert_eq!(
+            format_hook_command_for_platform(
+                r"C:\Program Files\quotanap\quotanap.exe",
+                HookEventKind::PostToolUse,
+                3,
+                true,
+            ),
+            r#""C:\Program Files\quotanap\quotanap.exe" hook --event PostToolUse --red-grace-turns 3"#
+        );
+        assert_eq!(
+            format_hook_command_for_platform(
+                r"C:\Users\Alice Smith\quotanap.exe",
+                HookEventKind::Stop,
+                2,
+                true,
+            ),
+            r#""C:\Users\Alice Smith\quotanap.exe" hook --event Stop --red-grace-turns 2"#
+        );
+
+        // Embedded quotes on Windows are escaped cleanly
+        assert_eq!(
+            format_hook_command_for_platform(
+                r#"C:\dir"name\quotanap.exe"#,
+                HookEventKind::PostInvocation,
+                2,
+                true,
+            ),
+            r#""C:\dir\"name\quotanap.exe" hook --event PostInvocation --red-grace-turns 2"#
+        );
+
+        // Unix preserves exact POSIX single-quoting
+        assert_eq!(
+            format_hook_command_for_platform(
+                "/usr/local/bin/quotanap",
+                HookEventKind::PreInvocation,
+                2,
+                false,
+            ),
+            "/usr/local/bin/quotanap hook --event PreInvocation --red-grace-turns 2"
+        );
+        assert_eq!(
+            format_hook_command_for_platform(
+                "/tmp/dir with 'quote' space/quotanap",
+                HookEventKind::PreInvocation,
+                2,
+                false,
+            ),
+            "'/tmp/dir with '\\''quote'\\'' space/quotanap' hook --event PreInvocation --red-grace-turns 2"
+        );
     }
 }
