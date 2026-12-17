@@ -4,9 +4,7 @@
 
 I kept hitting the 5h limit halfway through long multi-agent workflows on Antigravity (`agy` / IDE / App) and losing context or wasting tokens getting everything back up to speed, so I built `quotanap`. It sits in another terminal watching your repo, hooks into the IDE to save a handoff file and commit WIP changes before quota hits 0%, and sets an OS timer to pick back up after reset.
 
-<!-- 15s vhs demo gif goes here:
 ![quotanap demo](assets/demo.gif)
--->
 
 ## Why it stays out of your way
 
