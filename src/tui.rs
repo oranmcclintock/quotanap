@@ -836,9 +836,19 @@ fn render_header(frame: &mut Frame, area: Rect, snapshot: &WatcherSnapshot, now:
                 Span::raw(" "),
                 Span::styled(wk_tok, wk_style),
             ];
-            if !turn_tok.is_empty() && core_line.chars().count() + turn_tok.chars().count() <= width
-            {
-                spans.push(Span::styled(turn_tok, Style::default().fg(Color::Gray)));
+            let mut used_width = core_line.chars().count();
+            if !turn_tok.is_empty() && used_width + turn_tok.chars().count() <= width {
+                spans.push(Span::styled(
+                    turn_tok.clone(),
+                    Style::default().fg(Color::Gray),
+                ));
+                used_width += turn_tok.chars().count();
+            }
+            if let Some(ref pace) = snapshot.pace_summary {
+                let pace_tok = format!(" {pace}");
+                if used_width + pace_tok.chars().count() <= width {
+                    spans.push(Span::styled(pace_tok, Style::default().fg(Color::Cyan)));
+                }
             }
             lines.push(Line::from(spans));
         }

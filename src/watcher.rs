@@ -22,6 +22,10 @@ use crate::hook::{HookPayload, inject_system_message, terminate_hook_response};
 use crate::ipc::{
     self, ControlAction, ControlResponse, HookEventKind, IpcRequest, WatcherMetadata,
 };
+use crate::planner::{
+    MIN_RECORDED_WEEKLY_PCT, SprintRecord, WeeklyPacePlan, append_sprint_record,
+    compute_weekly_plan, default_history_path, format_pace_badge, load_sprint_history,
+};
 use crate::quota::{
     GroupEvaluation, QuotaThresholds, QuotaZone, UsageData, compute_resume_at, evaluate_group,
     fetch_usage, model_to_group_name,
@@ -65,6 +69,8 @@ pub struct WatcherConfig {
     pub thresholds: QuotaThresholds,
     pub burn_policy: BurnPolicyConfig,
     pub cli_max_burn_rate: Option<f64>,
+    pub cli_max_session_weekly_pct: Option<f64>,
+    pub history_path: Option<PathBuf>,
     pub red_grace_turns: u32,
     pub model: String,
     pub fallback_model: Option<String>,
@@ -86,6 +92,8 @@ impl WatcherConfig {
             thresholds: QuotaThresholds::default(),
             burn_policy: BurnPolicyConfig::default(),
             cli_max_burn_rate: None,
+            cli_max_session_weekly_pct: None,
+            history_path: None,
             red_grace_turns: 2,
             model: "gemini-4-neon-medium".to_string(),
             fallback_model: None,
@@ -145,11 +153,18 @@ struct PostStopContext {
     wake_backend: ResolvedWakeBackend,
     wake_dir: Option<PathBuf>,
     on_checkpoint_cmd: Option<String>,
+    history_path: Option<PathBuf>,
+    active_group: String,
+    duration_secs: u64,
+    session_five_hour_used_pct: f64,
+    session_weekly_used_pct: f64,
     dry_run: bool,
 }
 
 struct WatcherState {
     cfg: WatcherConfig,
+    started_at: DateTime<Utc>,
+    sprint_history: Vec<SprintRecord>,
     latest_usage: Option<UsageData>,
     burn_tracker: BurnTracker,
     events: EventRingBuffer,
@@ -169,8 +184,15 @@ struct WatcherState {
 impl WatcherState {
     fn new(cfg: WatcherConfig, snapshot_tx: watch::Sender<WatcherSnapshot>) -> Self {
         let active_model = cfg.model.clone();
+        let history_path = cfg
+            .history_path
+            .clone()
+            .unwrap_or_else(default_history_path);
+        let sprint_history = load_sprint_history(&history_path);
         Self {
             cfg,
+            started_at: Utc::now(),
+            sprint_history,
             latest_usage: None,
             burn_tracker: BurnTracker::new(),
             events: EventRingBuffer::new(MAX_EVENTS),
@@ -229,14 +251,47 @@ impl WatcherState {
         model_to_group_name(&self.active_model)
     }
 
+    fn compute_active_weekly_plan(&self, now: DateTime<Utc>) -> Option<WeeklyPacePlan> {
+        let usage = self.latest_usage.as_ref()?;
+        let group = usage
+            .groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(self.active_group()))?;
+        let weekly = group
+            .buckets
+            .iter()
+            .find(|b| b.window.eq_ignore_ascii_case("weekly"))?;
+        let five_h = group
+            .buckets
+            .iter()
+            .find(|b| b.window.eq_ignore_ascii_case("5h"))
+            .map(|b| b.remaining_fraction * 100.0);
+        Some(compute_weekly_plan(
+            &group.name,
+            weekly.remaining_fraction * 100.0,
+            &weekly.reset_time,
+            five_h,
+            now,
+            self.cfg.burn_policy.planned_sprints_per_week,
+            &self.sprint_history,
+        ))
+    }
+
     fn evaluate_runtime_policy(&self, now: DateTime<Utc>) -> Option<RuntimePolicyEvaluation> {
         let usage = self.latest_usage.as_ref()?;
+        let mut effective_burn_policy = self.cfg.burn_policy.clone();
+        if effective_burn_policy.auto_pace_weekly
+            && self.cfg.cli_max_session_weekly_pct.is_none()
+            && let Some(plan) = self.compute_active_weekly_plan(now)
+        {
+            effective_burn_policy.max_session_weekly_pct = plan.recommended_session_weekly_pct;
+        }
         evaluate_group_runtime_policy(
             usage,
             self.active_group(),
             &self.active_model,
             self.cfg.thresholds,
-            &self.cfg.burn_policy,
+            &effective_burn_policy,
             self.cfg.cli_max_burn_rate,
             &self.burn_tracker,
             now,
@@ -280,8 +335,16 @@ impl WatcherState {
             .and_then(|p| p.last_turn_delta_pct)
             .or_else(|| self.burn_tracker.group_last_turn_delta_pct(&active_group));
         let session_weekly_delta_pct = policy.as_ref().and_then(|p| p.session_weekly_delta_pct);
-        let max_session_weekly_pct = self.cfg.burn_policy.max_session_weekly_pct;
+        let max_session_weekly_pct = policy
+            .as_ref()
+            .map_or(self.cfg.burn_policy.max_session_weekly_pct, |p| {
+                p.max_session_weekly_pct
+            });
         let breaker_reason = policy.as_ref().and_then(|p| p.breaker_reason.clone());
+        let pace_summary = self
+            .compute_active_weekly_plan(now)
+            .as_ref()
+            .map(format_pace_badge);
 
         let (mut bucket_5h, bucket_weekly, mut buckets) = if let Some(ref usage) = self.latest_usage
         {
@@ -372,6 +435,7 @@ impl WatcherState {
             session_weekly_delta_pct,
             max_session_weekly_pct,
             breaker_reason,
+            pace_summary,
             recent_events: self.events.snapshot(),
             state_summary,
             yellow_threshold: self.cfg.thresholds.yellow,
@@ -670,6 +734,33 @@ impl WatcherState {
                         entry.last_seen_epoch = now.timestamp();
                     }
                     let (wake_backend, wake_dir_ref) = self.cfg.effective_wake_target();
+                    let active_group = self.active_group().to_string();
+                    let duration_secs = (now - self.started_at).num_seconds().max(0) as u64;
+                    let session_weekly_used_pct = self
+                        .latest_usage
+                        .as_ref()
+                        .and_then(|u| self.burn_tracker.session_weekly_delta_pct(u, &active_group))
+                        .unwrap_or(0.0);
+                    let session_five_hour_used_pct = self
+                        .latest_usage
+                        .as_ref()
+                        .and_then(|u| {
+                            u.groups
+                                .iter()
+                                .find(|g| g.name.eq_ignore_ascii_case(&active_group))
+                                .and_then(|g| {
+                                    g.buckets
+                                        .iter()
+                                        .filter(|b| b.window.eq_ignore_ascii_case("5h"))
+                                        .filter_map(|b| {
+                                            self.burn_tracker.session_delta_pct(&g.name, &b.id)
+                                        })
+                                        .fold(None, |acc: Option<f64>, d| {
+                                            Some(acc.map_or(d, |m| m.max(d)))
+                                        })
+                                })
+                        })
+                        .unwrap_or(0.0);
                     post_stop_ctx = Some(PostStopContext {
                         repo_root: self.cfg.repo_root.clone(),
                         conversation_id: if payload.conversation_id.trim().is_empty() {
@@ -686,6 +777,11 @@ impl WatcherState {
                         wake_backend,
                         wake_dir: wake_dir_ref.map(Path::to_path_buf),
                         on_checkpoint_cmd: self.cfg.on_checkpoint_cmd.clone(),
+                        history_path: self.cfg.history_path.clone(),
+                        active_group,
+                        duration_secs,
+                        session_five_hour_used_pct,
+                        session_weekly_used_pct,
                         dry_run: self.cfg.dry_run,
                     });
                 }
@@ -1426,6 +1522,29 @@ async fn write_json_line<W: AsyncWrite + Unpin>(write_half: &mut W, val: &Value)
 }
 
 async fn run_post_stop_actions(ctx: PostStopContext, state: Arc<Mutex<WatcherState>>) {
+    if !ctx.dry_run && ctx.session_weekly_used_pct >= MIN_RECORDED_WEEKLY_PCT {
+        let repo_name = ctx
+            .repo_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let record = SprintRecord {
+            timestamp: Utc::now(),
+            repo_name,
+            model_group: ctx.active_group.clone(),
+            model: ctx.active_model.clone(),
+            duration_secs: ctx.duration_secs,
+            five_hour_used_pct: ctx.session_five_hour_used_pct,
+            weekly_used_pct: ctx.session_weekly_used_pct,
+        };
+        let hist_path = ctx
+            .history_path
+            .clone()
+            .unwrap_or_else(default_history_path);
+        let _ = append_sprint_record(&hist_path, &record);
+    }
+
     let preferred = ctx.repo_root.join(".quotanap").join("handoff.json");
     let fallback = ctx.repo_root.join("handoff.json");
 

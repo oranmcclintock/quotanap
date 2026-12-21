@@ -17,6 +17,13 @@ pub const DEFAULT_MAX_TURN_PCT: f64 = 8.0;
 pub const DEFAULT_SPIKE_RUNWAY_MULTIPLIER: f64 = 2.5;
 pub const DEFAULT_DANGEROUSLY_SKIP_PERMISSIONS: bool = true;
 pub const DEFAULT_RUNNER_MODE: &str = "accept-edits";
+pub const DEFAULT_PLANNED_SPRINTS_PER_WEEK: u32 = crate::planner::DEFAULT_PLANNED_SPRINTS_PER_WEEK;
+pub const MAX_PLANNED_SPRINTS_PER_WEEK: u32 = 28;
+pub const DEFAULT_AUTO_PACE_WEEKLY: bool = false;
+
+fn default_planned_sprints_per_week() -> u32 {
+    DEFAULT_PLANNED_SPRINTS_PER_WEEK
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerPolicyConfig {
@@ -50,6 +57,10 @@ pub struct BurnPolicyConfig {
     pub model_burn_rate_overrides: BTreeMap<String, f64>,
     pub max_turn_pct: f64,
     pub spike_runway_multiplier: f64,
+    #[serde(default = "default_planned_sprints_per_week")]
+    pub planned_sprints_per_week: u32,
+    #[serde(default)]
+    pub auto_pace_weekly: bool,
 }
 
 impl Default for BurnPolicyConfig {
@@ -63,6 +74,8 @@ impl Default for BurnPolicyConfig {
             model_burn_rate_overrides,
             max_turn_pct: DEFAULT_MAX_TURN_PCT,
             spike_runway_multiplier: DEFAULT_SPIKE_RUNWAY_MULTIPLIER,
+            planned_sprints_per_week: DEFAULT_PLANNED_SPRINTS_PER_WEEK,
+            auto_pace_weekly: DEFAULT_AUTO_PACE_WEEKLY,
         }
     }
 }
@@ -140,6 +153,15 @@ impl BurnPolicyConfig {
                 self.spike_runway_multiplier
             );
         }
+        if self.planned_sprints_per_week == 0
+            || self.planned_sprints_per_week > MAX_PLANNED_SPRINTS_PER_WEEK
+        {
+            bail!(
+                "planned_sprints_per_week must be between 1 and {} (got {})",
+                MAX_PLANNED_SPRINTS_PER_WEEK,
+                self.planned_sprints_per_week
+            );
+        }
         for (model_key, &cap) in &self.model_burn_rate_overrides {
             if model_key.trim().is_empty() {
                 bail!("model_burn_rate_overrides cannot contain an empty model key");
@@ -176,6 +198,8 @@ pub struct CliOverrides {
     pub resume_buffer_secs: Option<i64>,
     pub dangerously_skip_permissions: Option<bool>,
     pub mode: Option<String>,
+    pub sprints_per_week: Option<u32>,
+    pub pace: Option<bool>,
 }
 
 impl QuotanapConfig {
@@ -210,6 +234,12 @@ impl QuotanapConfig {
         if let Some(ref m) = cli.mode {
             self.runner.mode = m.clone();
         }
+        if let Some(v) = cli.sprints_per_week {
+            self.burn.planned_sprints_per_week = v;
+        }
+        if let Some(v) = cli.pace {
+            self.burn.auto_pace_weekly = v;
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -229,6 +259,10 @@ struct RawBurnSection {
     model_burn_rate_overrides: Option<BTreeMap<String, f64>>,
     max_turn_pct: Option<f64>,
     spike_runway_multiplier: Option<f64>,
+    #[serde(default)]
+    planned_sprints_per_week: Option<u32>,
+    #[serde(default)]
+    auto_pace_weekly: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -255,6 +289,10 @@ struct RawConfigFile {
     model_burn_rate_overrides: Option<BTreeMap<String, f64>>,
     max_turn_pct: Option<f64>,
     spike_runway_multiplier: Option<f64>,
+    #[serde(default)]
+    planned_sprints_per_week: Option<u32>,
+    #[serde(default)]
+    auto_pace_weekly: Option<bool>,
     yellow: Option<f64>,
     red: Option<f64>,
     resume_buffer_secs: Option<i64>,
@@ -301,6 +339,12 @@ impl QuotanapConfig {
             if let Some(v) = burn.spike_runway_multiplier {
                 self.burn.spike_runway_multiplier = v;
             }
+            if let Some(v) = burn.planned_sprints_per_week {
+                self.burn.planned_sprints_per_week = v;
+            }
+            if let Some(v) = burn.auto_pace_weekly {
+                self.burn.auto_pace_weekly = v;
+            }
         }
 
         if let Some(v) = raw.max_session_weekly_pct {
@@ -320,6 +364,12 @@ impl QuotanapConfig {
         }
         if let Some(v) = raw.spike_runway_multiplier {
             self.burn.spike_runway_multiplier = v;
+        }
+        if let Some(v) = raw.planned_sprints_per_week {
+            self.burn.planned_sprints_per_week = v;
+        }
+        if let Some(v) = raw.auto_pace_weekly {
+            self.burn.auto_pace_weekly = v;
         }
 
         if let Some(thresh) = raw.thresholds {
@@ -785,5 +835,51 @@ red = 0.10
         fs::write(repo_config_path(&repo), "on_checkpoint_cmd = \"   \"\n").unwrap();
         let cleared = load_config_with_global_override(&repo, Some(&global_path)).unwrap();
         assert_eq!(cleared.on_checkpoint_cmd, None);
+    }
+
+    #[test]
+    fn planner_fields_default_on_legacy_toml_and_apply_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".quotanap")).unwrap();
+
+        // Legacy TOML without planned_sprints_per_week or auto_pace_weekly
+        fs::write(
+            repo_config_path(&repo),
+            "max_session_weekly_pct = 15.0\n[burn]\nmax_turn_pct = 8.0\n",
+        )
+        .unwrap();
+        let legacy = load_config_with_global_override(&repo, None).unwrap();
+        assert_eq!(legacy.burn.planned_sprints_per_week, 4);
+        assert!(!legacy.burn.auto_pace_weekly);
+
+        // Section + top-level TOML overrides
+        fs::write(
+            repo_config_path(&repo),
+            "planned_sprints_per_week = 7\n[burn]\nplanned_sprints_per_week = 5\nauto_pace_weekly = true\n",
+        )
+        .unwrap();
+        let mut cfg = load_config_with_global_override(&repo, None).unwrap();
+        assert_eq!(cfg.burn.planned_sprints_per_week, 7);
+        assert!(cfg.burn.auto_pace_weekly);
+
+        // CLI overrides win
+        cfg.apply_cli_overrides(&CliOverrides {
+            sprints_per_week: Some(10),
+            pace: Some(false),
+            ..Default::default()
+        });
+        cfg.validate().unwrap();
+        assert_eq!(cfg.burn.planned_sprints_per_week, 10);
+        assert!(!cfg.burn.auto_pace_weekly);
+
+        // Bounds validation (1..=28)
+        for bad in [
+            "planned_sprints_per_week = 0\n",
+            "planned_sprints_per_week = 29\n",
+        ] {
+            fs::write(repo_config_path(&repo), bad).unwrap();
+            assert!(load_config_with_global_override(&repo, None).is_err());
+        }
     }
 }

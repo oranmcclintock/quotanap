@@ -4211,3 +4211,60 @@ exit 99
         String::from_utf8_lossy(&max_ok.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn plan_subcommand_json_returns_weekly_pace_plan() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let history_path = tmp.path().join("history.jsonl");
+    let fake_agy = write_fake_agy(
+        tmp.path(),
+        r#"
+if [[ "$*" == *"/usage"* ]]; then
+  cat <<'JSON'
+{"conversation_id":"","status":"SUCCESS","usage":{"total_tokens":0},"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.64,"reset_time":"2099-01-10T00:00:00Z"},{"id":"gemini-5h","name":"5h","window":"5h","remaining_fraction":0.85,"reset_time":"2099-01-01T05:00:00Z"}]}]}}}
+JSON
+  exit 0
+fi
+exit 99
+"#,
+    );
+
+    let out = Command::new(bin_path())
+        .args([
+            "plan",
+            "--json",
+            "--dir",
+            repo.to_str().unwrap(),
+            "--agy-bin",
+            fake_agy.to_str().unwrap(),
+            "--history-path",
+            history_path.to_str().unwrap(),
+            "--sprints",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "plan --json failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["pace_status"].as_str().is_some(),
+        "expected pace_status in JSON: {v}"
+    );
+    assert!(
+        v["estimated_sprints_remaining"].as_f64().is_some(),
+        "expected estimated_sprints_remaining in JSON: {v}"
+    );
+    assert!(
+        v["recommended_session_weekly_pct"].as_f64().is_some(),
+        "expected recommended_session_weekly_pct in JSON: {v}"
+    );
+    assert_eq!(v["planned_sprints_per_week"].as_u64(), Some(4));
+}

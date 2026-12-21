@@ -612,6 +612,8 @@ pub struct WatcherSnapshot {
     pub max_session_weekly_pct: f64,
     #[serde(default)]
     pub breaker_reason: Option<String>,
+    #[serde(default)]
+    pub pace_summary: Option<String>,
     pub recent_events: Vec<TelemetryEvent>,
     pub state_summary: String,
     pub yellow_threshold: f64,
@@ -659,6 +661,7 @@ impl WatcherSnapshot {
             session_weekly_delta_pct: None,
             max_session_weekly_pct: crate::config::DEFAULT_MAX_SESSION_WEEKLY_PCT,
             breaker_reason: None,
+            pace_summary: None,
             recent_events: Vec::new(),
             state_summary: "initializing (awaiting first quota poll)".to_string(),
             yellow_threshold,

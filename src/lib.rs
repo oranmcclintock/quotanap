@@ -2,6 +2,7 @@ pub mod config;
 pub mod git;
 pub mod hook;
 pub mod ipc;
+pub mod planner;
 pub mod quota;
 pub mod runner;
 pub mod schema;

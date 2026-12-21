@@ -18,6 +18,9 @@ use quotanap::hook::{
     run_hook_sync, uninstall_ide_in_dir,
 };
 use quotanap::ipc::{self, ControlAction, HookEventKind, IpcRequest};
+use quotanap::planner::{
+    PaceStatus, compute_weekly_plan, default_history_path, load_sprint_history,
+};
 use quotanap::quota::{
     QuotaDecision, QuotaThresholds, QuotaZone, UsageRetryPolicy, decide_quota, fetch_usage,
     fetch_usage_with_retry, model_to_group_name,
@@ -126,6 +129,14 @@ struct Cli {
     /// Multiplier applied to last-turn drop for dynamic Red floor lookahead (default: 2.5)
     #[arg(long, allow_hyphen_values = true)]
     spike_runway_multiplier: Option<f64>,
+
+    /// Auto-pace session weekly cap from remaining weekly quota and planned sprints
+    #[arg(long)]
+    pace: bool,
+
+    /// Planned number of sprints per week for pacing calculations (1..=28)
+    #[arg(long)]
+    sprints_per_week: Option<u32>,
 
     /// Grace turns allowed in Red zone before hard termination
     #[arg(long, default_value_t = 2)]
@@ -298,6 +309,22 @@ enum Commands {
         #[arg(value_parser = parse_control_action)]
         action: ControlAction,
     },
+
+    /// Compute a weekly quota pacing plan and sprint budget
+    Plan {
+        #[arg(short = 'm', long, default_value = "gemini-4-neon-medium")]
+        model: String,
+        #[arg(long)]
+        sprints: Option<u32>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        history_path: Option<PathBuf>,
+        #[arg(long, default_value = "agy")]
+        agy_bin: String,
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+    },
 }
 
 fn parse_hook_event(raw: &str) -> Result<HookEventKind, String> {
@@ -332,6 +359,10 @@ struct WatchArgs {
     max_turn_pct: Option<f64>,
     #[arg(long, allow_hyphen_values = true)]
     spike_runway_multiplier: Option<f64>,
+    #[arg(long)]
+    pace: bool,
+    #[arg(long)]
+    sprints_per_week: Option<u32>,
     #[arg(long, default_value_t = 2)]
     red_grace_turns: u32,
     #[arg(long)]
@@ -679,6 +710,8 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
                 min_burn_window_secs: cli.min_burn_window_secs,
                 max_turn_pct: cli.max_turn_pct,
                 spike_runway_multiplier: cli.spike_runway_multiplier,
+                pace: cli.pace,
+                sprints_per_week: cli.sprints_per_week,
                 red_grace_turns: cli.red_grace_turns,
                 runtime_dir: cli.runtime_dir,
                 notify_bin: cli.notify_bin,
@@ -802,6 +835,22 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             runtime_dir,
             action,
         } => run_control_command(dir, runtime_dir, action),
+
+        Commands::Plan {
+            model,
+            sprints,
+            json,
+            history_path,
+            agy_bin,
+            dir,
+        } => run_async(run_plan_command(
+            model,
+            sprints,
+            json,
+            history_path,
+            agy_bin,
+            dir,
+        )),
     }
 }
 
@@ -838,6 +887,8 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         yellow: args.yellow,
         red: args.red,
         resume_buffer_secs: args.resume_buffer_secs,
+        sprints_per_week: args.sprints_per_week,
+        pace: if args.pace { Some(true) } else { None },
         ..Default::default()
     };
     cfg_resolved.apply_cli_overrides(&overrides);
@@ -855,6 +906,8 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         thresholds: cfg_resolved.thresholds,
         burn_policy: cfg_resolved.burn,
         cli_max_burn_rate: args.max_burn_rate,
+        cli_max_session_weekly_pct: args.max_session_weekly_pct,
+        history_path: None,
         red_grace_turns: args.red_grace_turns,
         model: args.model,
         fallback_model: args.fallback_model,
@@ -864,6 +917,94 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
 
     let handle = spawn_watcher(cfg).await?;
     tui::run_watch_ui(handle, args.plain).await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run_plan_command(
+    model: String,
+    sprints: Option<u32>,
+    json: bool,
+    history_path: Option<PathBuf>,
+    agy_bin: String,
+    dir: PathBuf,
+) -> Result<ExitCode> {
+    let repo_root = resolve_absolute_path(&dir)?;
+    let cfg = load_config(&repo_root)?;
+    let planned_sprints = sprints.unwrap_or(cfg.burn.planned_sprints_per_week);
+
+    let usage = fetch_usage_with_retry(&agy_bin, 20, false, UsageRetryPolicy::default()).await?;
+    let group_name = model_to_group_name(&model);
+    let group = usage
+        .groups
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case(group_name))
+        .ok_or_else(|| anyhow::anyhow!("quota group '{group_name}' not found in /usage output"))?;
+    let weekly = group
+        .buckets
+        .iter()
+        .find(|b| b.window.eq_ignore_ascii_case("weekly"))
+        .ok_or_else(|| anyhow::anyhow!("weekly bucket not found for group '{}'", group.name))?;
+    let five_h = group
+        .buckets
+        .iter()
+        .find(|b| b.window.eq_ignore_ascii_case("5h"))
+        .map(|b| b.remaining_fraction * 100.0);
+
+    let hist_path = history_path.unwrap_or_else(default_history_path);
+    let history = load_sprint_history(&hist_path);
+    let plan = compute_weekly_plan(
+        &group.name,
+        weekly.remaining_fraction * 100.0,
+        &weekly.reset_time,
+        five_h,
+        Utc::now(),
+        planned_sprints,
+        &history,
+    );
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        let status_label = match plan.pace_status {
+            PaceStatus::Ahead => "AHEAD",
+            PaceStatus::OnTrack => "ON_TRACK",
+            PaceStatus::OverBudget => "OVER_BUDGET",
+        };
+        let reset_days = (plan.hours_until_weekly_reset / 24.0).floor() as u64;
+        let reset_rem_hours = plan.hours_until_weekly_reset - (reset_days as f64 * 24.0);
+        let cost_source = if plan.history_sample_count > 0 {
+            format!("learned from {} sprint(s)", plan.history_sample_count)
+        } else {
+            format!("default: 100% / {} sprints", plan.planned_sprints_per_week)
+        };
+        println!("Weekly Quota Plan ({})", plan.group);
+        println!(
+            "  Weekly Remaining        : {:.1}%",
+            plan.weekly_remaining_pct
+        );
+        println!("  Reset In                : {reset_days}d {reset_rem_hours:.1}h");
+        println!(
+            "  Pace Status             : {status_label} ({:+.1}% vs {:.1}% expected)",
+            plan.pace_delta_pct, plan.expected_remaining_pct
+        );
+        println!(
+            "  Sprint Cost             : {:.1}%/sprint ({cost_source})",
+            plan.avg_weekly_pct_per_sprint
+        );
+        println!(
+            "  Est. Sprints Left       : ~{:.1}",
+            plan.estimated_sprints_remaining
+        );
+        println!(
+            "  Daily Budget            : {:.1}%/day",
+            plan.daily_budget_pct
+        );
+        println!(
+            "  Recommended Session Cap : {:.1}%",
+            plan.recommended_session_weekly_pct
+        );
+    }
+
     Ok(ExitCode::SUCCESS)
 }
 
@@ -955,6 +1096,7 @@ async fn run_loop(args: &RunArgs) -> Result<ExitCode> {
         resume_buffer_secs: args.resume_buffer_secs,
         dangerously_skip_permissions: skip_perm_override,
         mode: args.mode.clone(),
+        ..Default::default()
     };
     cfg_resolved.apply_cli_overrides(&overrides);
     cfg_resolved.validate()?;
