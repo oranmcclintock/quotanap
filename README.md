@@ -57,11 +57,12 @@ You can also run a task headlessly in bounded slices. It auto-commits to `wip/qu
 quotanap "Refactor parser and add edge-case tests" -d /path/to/repo
 quotanap --resume -d /path/to/repo
 quotanap quota --json
+quotanap plan
 ```
 
 ## How it works
 
-1. Watcher and TUI (`quotanap -d <repo>`) holds quota state, burn-rate telemetry, and the local IPC server. Hotkeys: `c` (checkpoint now), `p` (poll now), `q` (detach). Use `--plain` for scrolling logs or `quotanap control -d <repo> {checkpoint|poll|status|detach}` from scripts.
+1. Watcher and TUI (`quotanap -d <repo>`) holds quota state, burn-rate telemetry, weekly pace readout, and the local IPC server. Pass `--pace --sprints-per-week 4` to auto-size each session's weekly cap from your remaining weekly allowance and local sprint history (`history.jsonl`). Hotkeys: `c` (checkpoint now), `p` (poll now), `q` (detach). Use `--plain` for scrolling logs or `quotanap control -d <repo> {checkpoint|poll|status|detach}` from scripts.
 2. IDE hooks (`quotanap hook <event>`): `quotanap init` backs up `~/.gemini/config/hooks.json` to `hooks.json.bak` and merges the 4 hooks without touching your existing ones.
 3. Config precedence: built-in defaults -> `~/.config/quotanap/config.toml` (or `%APPDATA%\quotanap\config.toml`) -> `.quotanap/config.toml` -> CLI flags. You can also set an optional `on_checkpoint_cmd` in `.quotanap/config.toml` to run a detached custom command or failover hook after a verified Red checkpoint (`QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR` are set in its environment).
 
