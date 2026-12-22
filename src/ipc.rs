@@ -62,6 +62,7 @@ const FNV_PRIME_128: u128 = 0x0000000001000000000000000000013b;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HookEventKind {
     PreInvocation,
+    PreToolUse,
     PostToolUse,
     PostInvocation,
     Stop,
@@ -71,6 +72,7 @@ impl fmt::Display for HookEventKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PreInvocation => f.write_str("PreInvocation"),
+            Self::PreToolUse => f.write_str("PreToolUse"),
             Self::PostToolUse => f.write_str("PostToolUse"),
             Self::PostInvocation => f.write_str("PostInvocation"),
             Self::Stop => f.write_str("Stop"),
@@ -89,11 +91,12 @@ impl FromStr for HookEventKind {
             .collect();
         match normalized.as_str() {
             "preinvocation" => Ok(Self::PreInvocation),
+            "pretooluse" => Ok(Self::PreToolUse),
             "posttooluse" => Ok(Self::PostToolUse),
             "postinvocation" => Ok(Self::PostInvocation),
             "stop" => Ok(Self::Stop),
             _ => bail!(
-                "invalid hook event '{s}' (expected PreInvocation, PostToolUse, PostInvocation, or Stop)"
+                "invalid hook event '{s}' (expected PreInvocation, PreToolUse, PostToolUse, PostInvocation, or Stop)"
             ),
         }
     }

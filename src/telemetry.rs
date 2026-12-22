@@ -455,6 +455,7 @@ pub enum TelemetryEventKind {
     WatcherStarted,
     WatcherDetached,
     PreInvocation,
+    PreToolUse,
     PostToolUse,
     PostInvocation,
     Stop,
@@ -467,6 +468,9 @@ pub enum TelemetryEventKind {
     HandoffSynthesized,
     NotifySent,
     TimerScheduled,
+    CacheHeartbeat,
+    CompactAdvisory,
+    ModelSwitch,
 }
 
 impl fmt::Display for TelemetryEventKind {
@@ -475,6 +479,7 @@ impl fmt::Display for TelemetryEventKind {
             Self::WatcherStarted => "START",
             Self::WatcherDetached => "DETACH",
             Self::PreInvocation => "PRE",
+            Self::PreToolUse => "PRE_TOOL",
             Self::PostToolUse => "TOOL",
             Self::PostInvocation => "POST",
             Self::Stop => "STOP",
@@ -487,6 +492,9 @@ impl fmt::Display for TelemetryEventKind {
             Self::HandoffSynthesized => "HANDOFF",
             Self::NotifySent => "NOTIFY",
             Self::TimerScheduled => "TIMER",
+            Self::CacheHeartbeat => "CACHE",
+            Self::CompactAdvisory => "COMPACT",
+            Self::ModelSwitch => "MODEL",
         };
         f.write_str(label)
     }
@@ -622,6 +630,10 @@ pub struct WatcherSnapshot {
     pub active_red_hits: u32,
     pub awaiting_handoff_stop: bool,
     pub terminated: bool,
+    #[serde(default)]
+    pub cache_warm_remaining_secs: Option<i64>,
+    #[serde(default)]
+    pub transcript_bytes: Option<u64>,
 }
 
 impl WatcherSnapshot {
@@ -670,6 +682,8 @@ impl WatcherSnapshot {
             active_red_hits: 0,
             awaiting_handoff_stop: false,
             terminated: false,
+            cache_warm_remaining_secs: None,
+            transcript_bytes: None,
         }
     }
 

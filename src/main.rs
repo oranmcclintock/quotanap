@@ -182,6 +182,10 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
+    /// Keep prompt KV-cache warm during long-running commands via PreToolUse & Stop hooks
+    #[arg(long)]
+    keep_cache_warm: bool,
+
     /// Override agy binary path
     #[arg(long, default_value = "agy")]
     agy_bin: String,
@@ -238,6 +242,9 @@ enum Commands {
         /// Grace turns allowed in Red zone before hard termination (bootstrap mode)
         #[arg(long, default_value_t = 2)]
         red_grace_turns: u32,
+        /// Register PreToolUse hook for prompt KV-cache warming (bootstrap mode)
+        #[arg(long)]
+        keep_cache_warm: bool,
         /// Output path for v1 handoff JSON (legacy mode, defaults to handoff.json)
         #[arg(long)]
         handoff: Option<PathBuf>,
@@ -281,6 +288,8 @@ enum Commands {
         cache_dir: Option<PathBuf>,
         #[arg(long, default_value = "agy")]
         agy_bin: String,
+        #[arg(long)]
+        keep_cache_warm: bool,
     },
 
     /// Install the global /quotanap skill and lifecycle hooks for Antigravity IDE/App/CLI
@@ -292,6 +301,9 @@ enum Commands {
         red_grace_turns: u32,
         #[arg(long, default_value_t = 60)]
         cache_ttl_secs: u64,
+        /// Register PreToolUse hook for prompt KV-cache warming
+        #[arg(long)]
+        keep_cache_warm: bool,
     },
 
     /// Remove the global /quotanap skill and lifecycle hooks from ~/.gemini/config
@@ -383,6 +395,8 @@ struct WatchArgs {
     wake_backend: Option<WakeBackendArg>,
     #[arg(long)]
     dry_run: bool,
+    #[arg(long)]
+    keep_cache_warm: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -594,6 +608,9 @@ where
                     let _ = val_str.parse::<u32>().ok()?;
                 }
                 "--cache-dir" | "--agy-bin" => {}
+                "--keep-cache-warm" => {
+                    let _ = val_str.parse::<bool>().ok()?;
+                }
                 _ => return None,
             }
             continue;
@@ -628,6 +645,7 @@ where
             "--cache-dir" | "--agy-bin" => {
                 let _ = it.next()?;
             }
+            "--keep-cache-warm" => {}
             _ => return None,
         }
     }
@@ -722,6 +740,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
                 wake_dir: cli.wake_dir,
                 wake_backend: cli.wake_backend,
                 dry_run: cli.dry_run,
+                keep_cache_warm: cli.keep_cache_warm,
             };
             return run_async(run_watch_command(watch_args));
         }
@@ -751,6 +770,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
         Commands::Init {
             dir,
             red_grace_turns,
+            keep_cache_warm,
             handoff,
             task_id,
             goal,
@@ -760,6 +780,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
         } => run_init_command(
             dir,
             red_grace_turns,
+            keep_cache_warm,
             handoff,
             task_id,
             goal,
@@ -778,6 +799,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             no_hook,
             red_grace_turns,
             cache_ttl_secs,
+            keep_cache_warm,
         } => {
             let config_dir = default_gemini_config_dir()?;
             let repo_skill = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -795,6 +817,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
                     !no_hook,
                     red_grace_turns,
                     cache_ttl_secs,
+                    keep_cache_warm,
                 )?
             } else {
                 let dst_dir = install_embedded_skill(&config_dir)?;
@@ -805,6 +828,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
                     !no_hook,
                     red_grace_turns,
                     cache_ttl_secs,
+                    keep_cache_warm,
                 )?;
                 (Some(dst_dir), hooks)
             };
@@ -889,6 +913,11 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         resume_buffer_secs: args.resume_buffer_secs,
         sprints_per_week: args.sprints_per_week,
         pace: if args.pace { Some(true) } else { None },
+        keep_cache_warm: if args.keep_cache_warm {
+            Some(true)
+        } else {
+            None
+        },
         ..Default::default()
     };
     cfg_resolved.apply_cli_overrides(&overrides);
@@ -913,6 +942,8 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         fallback_model: args.fallback_model,
         on_checkpoint_cmd: cfg_resolved.on_checkpoint_cmd,
         dry_run: args.dry_run,
+        keep_cache_warm: cfg_resolved.keep_cache_warm,
+        compact_warn_bytes: cfg_resolved.compact_warn_bytes,
     };
 
     let handle = spawn_watcher(cfg).await?;
@@ -1518,6 +1549,7 @@ fn ensure_gitignore_entry(gitignore_path: &Path) -> Result<GitignoreUpdate> {
 fn run_init_command(
     dir: PathBuf,
     red_grace_turns: u32,
+    keep_cache_warm: bool,
     handoff: Option<PathBuf>,
     task_id: Option<String>,
     goal: Option<String>,
@@ -1555,8 +1587,15 @@ fn run_init_command(
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "quotanap".to_string());
-            let (_, hooks_path) =
-                install_ide_in_dir(&config_dir, None, &exe, true, red_grace_turns, 60)?;
+            let (_, hooks_path) = install_ide_in_dir(
+                &config_dir,
+                None,
+                &exe,
+                true,
+                red_grace_turns,
+                60,
+                keep_cache_warm,
+            )?;
 
             let global_skill_dir = install_embedded_skill(&config_dir)?;
             let workspace_skill_dir = install_embedded_skill(&repo_root.join(".agents"))?;
@@ -1887,6 +1926,7 @@ mod tests {
             Some(Commands::Init {
                 dir,
                 red_grace_turns,
+                keep_cache_warm,
                 handoff,
                 task_id,
                 goal,
@@ -1896,6 +1936,7 @@ mod tests {
             }) => {
                 assert_eq!(dir, PathBuf::from("."));
                 assert_eq!(red_grace_turns, 2);
+                assert!(!keep_cache_warm);
                 assert_eq!(handoff, None);
                 assert_eq!(task_id, None);
                 assert_eq!(goal, None);
@@ -1990,6 +2031,7 @@ mod tests {
         let err_partial = run_init_command(
             tmp.path().to_path_buf(),
             2,
+            false,
             None,
             Some("task-1".to_string()),
             None,
@@ -2007,6 +2049,7 @@ mod tests {
         let err_handoff_only = run_init_command(
             tmp.path().to_path_buf(),
             2,
+            false,
             Some(tmp.path().join("handoff.json")),
             None,
             None,
@@ -2018,8 +2061,18 @@ mod tests {
         assert!(err_handoff_only.to_string().contains("--task-id"));
 
         let missing_dir = tmp.path().join("does-not-exist");
-        let err_dir =
-            run_init_command(missing_dir, 2, None, None, None, None, None, Vec::new()).unwrap_err();
+        let err_dir = run_init_command(
+            missing_dir,
+            2,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap_err();
         assert!(err_dir.to_string().contains("does not exist"));
     }
 

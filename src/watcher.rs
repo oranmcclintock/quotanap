@@ -18,7 +18,10 @@ use tokio::task::JoinSet;
 
 use crate::config::BurnPolicyConfig;
 use crate::git::sanitize_slug;
-use crate::hook::{HookPayload, inject_system_message, terminate_hook_response};
+use crate::hook::{
+    HookPayload, handle_pre_tool_use, inject_system_message, inject_user_markdown,
+    is_run_command_daemon, terminate_hook_response,
+};
 use crate::ipc::{
     self, ControlAction, ControlResponse, HookEventKind, IpcRequest, WatcherMetadata,
 };
@@ -76,6 +79,8 @@ pub struct WatcherConfig {
     pub fallback_model: Option<String>,
     pub on_checkpoint_cmd: Option<String>,
     pub dry_run: bool,
+    pub keep_cache_warm: bool,
+    pub compact_warn_bytes: u64,
 }
 
 impl WatcherConfig {
@@ -99,6 +104,8 @@ impl WatcherConfig {
             fallback_model: None,
             on_checkpoint_cmd: None,
             dry_run: false,
+            keep_cache_warm: crate::config::DEFAULT_KEEP_CACHE_WARM,
+            compact_warn_bytes: crate::config::DEFAULT_COMPACT_WARN_BYTES,
         }
     }
 
@@ -138,6 +145,13 @@ struct ConversationState {
     awaiting_handoff_stop: bool,
     terminated: bool,
     last_seen_epoch: i64,
+    in_flight_commands: u32,
+    last_in_flight_task_id: Option<String>,
+    consecutive_heartbeats: u32,
+    last_invocation_epoch: Option<i64>,
+    last_transcript_bytes: Option<u64>,
+    warned_compact: bool,
+    last_model_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -379,6 +393,12 @@ impl WatcherState {
         let active_red_hits = conv_state.map_or(0, |c| c.red_hits);
         let awaiting_handoff_stop = conv_state.is_some_and(|c| c.awaiting_handoff_stop);
         let terminated = conv_state.is_some_and(|c| c.terminated);
+        let cache_warm_remaining_secs =
+            conv_state.and_then(|c| c.last_invocation_epoch).map(|ts| {
+                let elapsed = now.timestamp().saturating_sub(ts).max(0);
+                (300 - elapsed).max(0)
+            });
+        let transcript_bytes = conv_state.and_then(|c| c.last_transcript_bytes);
         let is_stale = self.is_stale_at(now);
 
         let base_summary = if terminated {
@@ -444,6 +464,8 @@ impl WatcherState {
             active_red_hits,
             awaiting_handoff_stop,
             terminated,
+            cache_warm_remaining_secs,
+            transcript_bytes,
         };
         let _ = self.snapshot_tx.send(snap);
     }
@@ -527,6 +549,63 @@ impl WatcherState {
                     TelemetryEventKind::PreInvocation,
                     format!("conv={conv_key} model={}{turn_tag}", self.active_model),
                 );
+
+                // 0-token advisories (Ranks #3 & #4): model-switch thrash + /compact pre-TTL & bloat.
+                let mut advisories: Vec<String> = Vec::new();
+                let mut model_switch_event: Option<String> = None;
+                let mut compact_event: Option<String> = None;
+                {
+                    let entry = self.conversations.entry(conv_key.clone()).or_default();
+                    entry.consecutive_heartbeats = 0;
+                    let idle_gap_secs = entry
+                        .last_invocation_epoch
+                        .map(|prev| now.timestamp().saturating_sub(prev));
+                    entry.last_invocation_epoch = Some(now.timestamp());
+
+                    let current_model = payload.model_name.trim();
+                    if !current_model.is_empty() {
+                        if let Some(ref prev) = entry.last_model_name
+                            && prev != current_model
+                        {
+                            model_switch_event =
+                                Some(format!("conv={conv_key} {prev} -> {current_model}"));
+                            advisories.push(format!(
+                                "[quotanap] Model switched mid-thread ({prev} -> {current_model}); prompt cache invalidated."
+                            ));
+                        }
+                        entry.last_model_name = Some(current_model.to_string());
+                    }
+
+                    if let Some(path) = payload
+                        .transcript_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        && let Ok(meta) = fs::metadata(path)
+                    {
+                        let bytes = meta.len();
+                        entry.last_transcript_bytes = Some(bytes);
+                        let warn_bytes = self.cfg.compact_warn_bytes;
+                        let size_trigger = warn_bytes > 0 && bytes >= warn_bytes;
+                        let ttl_trigger = warn_bytes > 0
+                            && idle_gap_secs.is_some_and(|gap| (210..=295).contains(&gap))
+                            && bytes >= warn_bytes / 2;
+                        if (size_trigger || ttl_trigger) && !entry.warned_compact {
+                            entry.warned_compact = true;
+                            let kb = bytes / 1024;
+                            compact_event = Some(format!("conv={conv_key} transcript={kb}KB"));
+                            advisories.push(format!(
+                                "[quotanap] Context transcript is {kb} KB — consider running `/compact` to reduce token burn."
+                            ));
+                        }
+                    }
+                }
+                if let Some(summary) = model_switch_event {
+                    self.push_event(now, TelemetryEventKind::ModelSwitch, summary);
+                }
+                if let Some(summary) = compact_event {
+                    self.push_event(now, TelemetryEventKind::CompactAdvisory, summary);
+                }
 
                 let force_red = self.manual_checkpoint_armed || eval_zone == Some(QuotaZone::Red);
                 let red_grace_turns = self.cfg.red_grace_turns;
@@ -641,11 +720,56 @@ impl WatcherState {
                     entry.red_hits = 0;
                     entry.awaiting_handoff_stop = false;
                     entry.terminated = false;
-                    json!({})
+                    if advisories.is_empty() {
+                        json!({})
+                    } else {
+                        inject_user_markdown(&advisories.join("\n\n"))
+                    }
                 } else {
                     let entry = self.conversations.entry(conv_key.clone()).or_default();
                     entry.last_seen_epoch = now.timestamp();
+                    if advisories.is_empty() {
+                        json!({})
+                    } else {
+                        inject_user_markdown(&advisories.join("\n\n"))
+                    }
+                }
+            }
+            HookEventKind::PreToolUse => {
+                if !self.cfg.keep_cache_warm {
                     json!({})
+                } else {
+                    let tool_name = payload
+                        .tool_call
+                        .as_ref()
+                        .and_then(|tc| tc.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if tool_name == "run_command" && !is_run_command_daemon(&payload) {
+                        let task_id = payload
+                            .tool_call
+                            .as_ref()
+                            .and_then(|tc| tc.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("any")
+                            .to_string();
+                        {
+                            let entry = self.conversations.entry(conv_key.clone()).or_default();
+                            entry.last_seen_epoch = now.timestamp();
+                            entry.in_flight_commands = entry.in_flight_commands.saturating_add(1);
+                            entry.last_in_flight_task_id = Some(task_id.clone());
+                        }
+                        self.push_event(
+                            now,
+                            TelemetryEventKind::PreToolUse,
+                            format!("conv={conv_key} tool=run_command id={task_id}"),
+                        );
+                        handle_pre_tool_use(&payload)
+                    } else {
+                        json!({})
+                    }
                 }
             }
             HookEventKind::PostInvocation => {
@@ -699,6 +823,10 @@ impl WatcherState {
                 );
                 let entry = self.conversations.entry(conv_key.clone()).or_default();
                 entry.last_seen_epoch = now.timestamp();
+                if tool_name == "run_command" {
+                    entry.in_flight_commands = entry.in_flight_commands.saturating_sub(1);
+                    entry.consecutive_heartbeats = 0;
+                }
                 json!({})
             }
             HookEventKind::Stop => {
@@ -784,8 +912,56 @@ impl WatcherState {
                         session_weekly_used_pct,
                         dry_run: self.cfg.dry_run,
                     });
+                    json!({})
+                } else {
+                    let red_hits = self.conversations.get(&conv_key).map_or(0, |c| c.red_hits);
+                    let handoff_just_written = fs::metadata(&handoff_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .is_some_and(|mtime| DateTime::<Utc>::from(mtime) >= self.started_at);
+
+                    if !self.cfg.keep_cache_warm
+                        || eval_zone == Some(QuotaZone::Red)
+                        || red_hits > 0
+                        || payload.error.is_some()
+                        || payload.fully_idle != Some(false)
+                        || payload.continuation_active == Some(true)
+                        || handoff_just_written
+                    {
+                        json!({})
+                    } else {
+                        let heartbeat_task = {
+                            let entry = self.conversations.entry(conv_key.clone()).or_default();
+                            entry.last_seen_epoch = now.timestamp();
+                            if entry.in_flight_commands > 0 && entry.consecutive_heartbeats < 3 {
+                                entry.consecutive_heartbeats =
+                                    entry.consecutive_heartbeats.saturating_add(1);
+                                Some((
+                                    entry
+                                        .last_in_flight_task_id
+                                        .clone()
+                                        .unwrap_or_else(|| "any".to_string()),
+                                    entry.consecutive_heartbeats,
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((task_id, count)) = heartbeat_task {
+                            self.push_event(
+                                now,
+                                TelemetryEventKind::CacheHeartbeat,
+                                format!("conv={conv_key} heartbeat #{count}/3 task={task_id}"),
+                            );
+                            json!({
+                                "decision": "continue",
+                                "reason": format!("Run schedule(DurationSeconds=180, TimerCondition=\"{task_id}\") to keep prompt cache warm.")
+                            })
+                        } else {
+                            json!({})
+                        }
+                    }
                 }
-                json!({})
             }
         };
 
@@ -3429,5 +3605,231 @@ JSON
         };
         fail_ctx.dry_run = false;
         run_post_stop_actions(fail_ctx, state).await;
+    }
+
+    #[test]
+    fn pre_tool_use_and_stop_heartbeat_guardrails() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut cfg = WatcherConfig::new(repo.clone());
+        cfg.keep_cache_warm = true;
+
+        let initial = WatcherSnapshot::initial(
+            repo.clone(),
+            cfg.model.clone(),
+            "Gemini Models".to_string(),
+            cfg.thresholds.yellow,
+            cfg.thresholds.red,
+            cfg.red_grace_turns,
+        );
+        let (tx, _rx) = watch::channel(initial);
+        let mut st = WatcherState::new(cfg, tx);
+        let now = DateTime::parse_from_rfc3339("2026-12-22T22:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let notify = Notify::new();
+
+        // PreToolUse with IsDaemon: true -> pass-through {}
+        let (resp_daemon, _) = st.handle_hook(
+            HookEventKind::PreToolUse,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                tool_call: Some(json!({
+                    "id": "task-daemon",
+                    "name": "run_command",
+                    "args": { "IsDaemon": true }
+                })),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_daemon, json!({}));
+
+        // PreToolUse with valid NotificationTimeoutSeconds in 1..=180 -> pass-through {}
+        let (resp_valid, _) = st.handle_hook(
+            HookEventKind::PreToolUse,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                tool_call: Some(json!({
+                    "id": "task-valid",
+                    "name": "run_command",
+                    "args": { "NotificationTimeoutSeconds": 120 }
+                })),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_valid, json!({}));
+
+        // PreToolUse with missing or >180 NotificationTimeoutSeconds -> overwrite to 180
+        let (resp_overwrite, _) = st.handle_hook(
+            HookEventKind::PreToolUse,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                tool_call: Some(json!({
+                    "id": "task-long",
+                    "name": "run_command",
+                    "args": { "NotificationTimeoutSeconds": 600 }
+                })),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(
+            resp_overwrite,
+            json!({
+                "decision": "allow",
+                "overwrite": { "NotificationTimeoutSeconds": 180 }
+            })
+        );
+
+        // Stop with fully_idle: true -> short-circuit {}
+        let (resp_idle, _) = st.handle_hook(
+            HookEventKind::Stop,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                fully_idle: Some(true),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_idle, json!({}));
+
+        // Stop with continuation_active: true -> short-circuit {}
+        let (resp_cont, _) = st.handle_hook(
+            HookEventKind::Stop,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                fully_idle: Some(false),
+                continuation_active: Some(true),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_cont, json!({}));
+
+        // Stop with fully_idle: false and in-flight command -> fires up to 3 times, then caps at {}
+        for i in 1..=3 {
+            let (resp_hb, _) = st.handle_hook(
+                HookEventKind::Stop,
+                HookPayload {
+                    conversation_id: "c-cache".to_string(),
+                    fully_idle: Some(false),
+                    ..Default::default()
+                },
+                now,
+                &notify,
+            );
+            assert_eq!(resp_hb["decision"], "continue", "heartbeat #{i}");
+            assert!(
+                resp_hb["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("TimerCondition=\"task-long\""),
+                "unexpected reason: {resp_hb}"
+            );
+        }
+        // 4th consecutive Stop -> capped at {}
+        let (resp_cap, _) = st.handle_hook(
+            HookEventKind::Stop,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                fully_idle: Some(false),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_cap, json!({}));
+
+        // Red-zone Stop -> short-circuit {} even if heartbeats reset
+        st.conversations
+            .get_mut("c-cache")
+            .unwrap()
+            .consecutive_heartbeats = 0;
+        st.apply_poll_success(make_usage(0.05), now);
+        let (resp_red, _) = st.handle_hook(
+            HookEventKind::Stop,
+            HookPayload {
+                conversation_id: "c-cache".to_string(),
+                fully_idle: Some(false),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(resp_red, json!({}));
+    }
+
+    #[test]
+    fn pre_invocation_zero_token_advisories_for_compact_and_model_switch() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        fs::write(&transcript, vec![b'x'; 600_000]).unwrap();
+
+        let cfg = WatcherConfig::new(repo.clone());
+        let initial = WatcherSnapshot::initial(
+            repo.clone(),
+            cfg.model.clone(),
+            "Gemini Models".to_string(),
+            cfg.thresholds.yellow,
+            cfg.thresholds.red,
+            cfg.red_grace_turns,
+        );
+        let (tx, _rx) = watch::channel(initial);
+        let mut st = WatcherState::new(cfg, tx);
+        let now = DateTime::parse_from_rfc3339("2026-12-22T22:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let notify = Notify::new();
+        st.apply_poll_success(make_usage(0.90), now);
+
+        // First PreInvocation with bloated transcript -> 0-token user_markdown (/compact)
+        let (r1, _) = st.handle_hook(
+            HookEventKind::PreInvocation,
+            HookPayload {
+                conversation_id: "c-adv".to_string(),
+                model_name: "gemini-4-neon-medium".to_string(),
+                transcript_path: Some(transcript.display().to_string()),
+                ..Default::default()
+            },
+            now,
+            &notify,
+        );
+        assert_eq!(r1["injectSteps"][0]["systemMessage"]["systemMessage"], "");
+        assert!(
+            r1["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("/compact")
+        );
+
+        // Second PreInvocation with mid-thread model switch -> 0-token user_markdown (model switch)
+        let (r2, _) = st.handle_hook(
+            HookEventKind::PreInvocation,
+            HookPayload {
+                conversation_id: "c-adv".to_string(),
+                model_name: "gemini-4-carbon-high".to_string(),
+                transcript_path: Some(transcript.display().to_string()),
+                ..Default::default()
+            },
+            now + ChronoDuration::seconds(10),
+            &notify,
+        );
+        assert_eq!(r2["injectSteps"][0]["systemMessage"]["systemMessage"], "");
+        let md2 = r2["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap();
+        assert!(md2.contains("gemini-4-neon-medium -> gemini-4-carbon-high"));
+        // /compact already warned once, so it should not repeat
+        assert!(!md2.contains("/compact"));
     }
 }

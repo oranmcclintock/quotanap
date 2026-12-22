@@ -20,6 +20,8 @@ pub const DEFAULT_RUNNER_MODE: &str = "accept-edits";
 pub const DEFAULT_PLANNED_SPRINTS_PER_WEEK: u32 = crate::planner::DEFAULT_PLANNED_SPRINTS_PER_WEEK;
 pub const MAX_PLANNED_SPRINTS_PER_WEEK: u32 = 28;
 pub const DEFAULT_AUTO_PACE_WEEKLY: bool = false;
+pub const DEFAULT_KEEP_CACHE_WARM: bool = false;
+pub const DEFAULT_COMPACT_WARN_BYTES: u64 = 512_000;
 
 fn default_planned_sprints_per_week() -> u32 {
     DEFAULT_PLANNED_SPRINTS_PER_WEEK
@@ -178,12 +180,27 @@ impl BurnPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QuotanapConfig {
     pub burn: BurnPolicyConfig,
     pub thresholds: QuotaThresholds,
     pub runner: RunnerPolicyConfig,
     pub on_checkpoint_cmd: Option<String>,
+    pub keep_cache_warm: bool,
+    pub compact_warn_bytes: u64,
+}
+
+impl Default for QuotanapConfig {
+    fn default() -> Self {
+        Self {
+            burn: BurnPolicyConfig::default(),
+            thresholds: QuotaThresholds::default(),
+            runner: RunnerPolicyConfig::default(),
+            on_checkpoint_cmd: None,
+            keep_cache_warm: DEFAULT_KEEP_CACHE_WARM,
+            compact_warn_bytes: DEFAULT_COMPACT_WARN_BYTES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -200,6 +217,8 @@ pub struct CliOverrides {
     pub mode: Option<String>,
     pub sprints_per_week: Option<u32>,
     pub pace: Option<bool>,
+    pub keep_cache_warm: Option<bool>,
+    pub compact_warn_bytes: Option<u64>,
 }
 
 impl QuotanapConfig {
@@ -239,6 +258,12 @@ impl QuotanapConfig {
         }
         if let Some(v) = cli.pace {
             self.burn.auto_pace_weekly = v;
+        }
+        if let Some(v) = cli.keep_cache_warm {
+            self.keep_cache_warm = v;
+        }
+        if let Some(v) = cli.compact_warn_bytes {
+            self.compact_warn_bytes = v;
         }
     }
 
@@ -299,6 +324,10 @@ struct RawConfigFile {
     dangerously_skip_permissions: Option<bool>,
     #[serde(default)]
     on_checkpoint_cmd: Option<String>,
+    #[serde(default)]
+    keep_cache_warm: Option<bool>,
+    #[serde(default)]
+    compact_warn_bytes: Option<u64>,
     burn: Option<RawBurnSection>,
     thresholds: Option<RawThresholdsSection>,
     runner: Option<RawRunnerSection>,
@@ -413,6 +442,12 @@ impl QuotanapConfig {
                 Some(trimmed.to_string())
             };
         }
+        if let Some(v) = raw.keep_cache_warm {
+            self.keep_cache_warm = v;
+        }
+        if let Some(v) = raw.compact_warn_bytes {
+            self.compact_warn_bytes = v;
+        }
 
         Ok(())
     }
@@ -518,7 +553,9 @@ pub fn default_config_toml() -> &'static str {
      min_burn_window_secs = 120\n\
      max_turn_pct = 8.0\n\
      spike_runway_multiplier = 2.5\n\
-     dangerously_skip_permissions = true\n\n\
+     dangerously_skip_permissions = true\n\
+     keep_cache_warm = false\n\
+     compact_warn_bytes = 512000\n\n\
      [model_burn_rate_overrides]\n\
      carbon = 45.0\n"
 }
@@ -881,5 +918,37 @@ red = 0.10
             fs::write(repo_config_path(&repo), bad).unwrap();
             assert!(load_config_with_global_override(&repo, None).is_err());
         }
+    }
+
+    #[test]
+    fn keep_cache_warm_and_compact_warn_bytes_backwards_compatible() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".quotanap")).unwrap();
+
+        // Legacy TOML without v0.3.0 fields defaults cleanly
+        fs::write(repo_config_path(&repo), "max_session_weekly_pct = 15.0\n").unwrap();
+        let legacy = load_config_with_global_override(&repo, None).unwrap();
+        assert!(!legacy.keep_cache_warm);
+        assert_eq!(legacy.compact_warn_bytes, DEFAULT_COMPACT_WARN_BYTES);
+
+        // Explicit TOML fields deserialize properly
+        fs::write(
+            repo_config_path(&repo),
+            "keep_cache_warm = true\ncompact_warn_bytes = 256000\n",
+        )
+        .unwrap();
+        let mut cfg = load_config_with_global_override(&repo, None).unwrap();
+        assert!(cfg.keep_cache_warm);
+        assert_eq!(cfg.compact_warn_bytes, 256_000);
+
+        // CLI overrides win
+        cfg.apply_cli_overrides(&CliOverrides {
+            keep_cache_warm: Some(false),
+            compact_warn_bytes: Some(1_024_000),
+            ..Default::default()
+        });
+        assert!(!cfg.keep_cache_warm);
+        assert_eq!(cfg.compact_warn_bytes, 1_024_000);
     }
 }

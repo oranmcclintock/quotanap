@@ -125,6 +125,7 @@ pub fn plain_kind_label(kind: TelemetryEventKind) -> &'static str {
         TelemetryEventKind::WatcherStarted => "START",
         TelemetryEventKind::WatcherDetached => "DETACH",
         TelemetryEventKind::PreInvocation => "PreInvocation",
+        TelemetryEventKind::PreToolUse => "PreToolUse",
         TelemetryEventKind::PostToolUse => "PostToolUse",
         TelemetryEventKind::PostInvocation => "PostInvocation",
         TelemetryEventKind::Stop => "Stop",
@@ -137,6 +138,9 @@ pub fn plain_kind_label(kind: TelemetryEventKind) -> &'static str {
         TelemetryEventKind::HandoffSynthesized => "Handoff",
         TelemetryEventKind::NotifySent => "Notify",
         TelemetryEventKind::TimerScheduled => "TimerScheduled",
+        TelemetryEventKind::CacheHeartbeat => "CacheHeartbeat",
+        TelemetryEventKind::CompactAdvisory => "CompactAdvisory",
+        TelemetryEventKind::ModelSwitch => "ModelSwitch",
     }
 }
 
@@ -847,7 +851,29 @@ fn render_header(frame: &mut Frame, area: Rect, snapshot: &WatcherSnapshot, now:
             if let Some(ref pace) = snapshot.pace_summary {
                 let pace_tok = format!(" {pace}");
                 if used_width + pace_tok.chars().count() <= width {
-                    spans.push(Span::styled(pace_tok, Style::default().fg(Color::Cyan)));
+                    spans.push(Span::styled(
+                        pace_tok.clone(),
+                        Style::default().fg(Color::Cyan),
+                    ));
+                    used_width += pace_tok.chars().count();
+                }
+            }
+            if let Some(rem) = snapshot.cache_warm_remaining_secs {
+                let cache_tok = format!(" cache:{rem}s");
+                if used_width + cache_tok.chars().count() <= width {
+                    let style = if rem <= 60 {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::Cyan)
+                    };
+                    spans.push(Span::styled(cache_tok.clone(), style));
+                    used_width += cache_tok.chars().count();
+                }
+            }
+            if let Some(bytes) = snapshot.transcript_bytes {
+                let ctx_tok = format!(" ctx:{}KB", bytes / 1024);
+                if used_width + ctx_tok.chars().count() <= width {
+                    spans.push(Span::styled(ctx_tok, Style::default().fg(Color::Gray)));
                 }
             }
             lines.push(Line::from(spans));
@@ -934,11 +960,15 @@ fn render_events(frame: &mut Frame, area: Rect, snapshot: &WatcherSnapshot) {
         .map(|ev| {
             let color = match ev.kind {
                 TelemetryEventKind::QuotaError | TelemetryEventKind::Terminate => Color::Red,
-                TelemetryEventKind::InjectYellow => Color::Yellow,
+                TelemetryEventKind::InjectYellow
+                | TelemetryEventKind::CompactAdvisory
+                | TelemetryEventKind::ModelSwitch => Color::Yellow,
                 TelemetryEventKind::InjectRed | TelemetryEventKind::ManualCheckpoint => {
                     Color::Magenta
                 }
-                TelemetryEventKind::TimerScheduled | TelemetryEventKind::NotifySent => Color::Cyan,
+                TelemetryEventKind::TimerScheduled
+                | TelemetryEventKind::NotifySent
+                | TelemetryEventKind::CacheHeartbeat => Color::Cyan,
                 TelemetryEventKind::QuotaPoll => Color::Green,
                 _ => Color::White,
             };

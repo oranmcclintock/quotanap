@@ -85,6 +85,12 @@ pub struct HookPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub continuation_active: Option<bool>,
+    #[serde(
+        default,
+        alias = "transcript_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transcript_path: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -235,6 +241,57 @@ pub fn inject_system_message(msg: &str) -> Value {
                 }
             }
         ]
+    })
+}
+
+pub fn inject_user_markdown(markdown: &str) -> Value {
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {
+                        "user_markdown": markdown
+                    }
+                }
+            }
+        ]
+    })
+}
+
+pub(crate) fn tool_call_args(payload: &HookPayload) -> Option<&Value> {
+    let tc = payload.tool_call.as_ref()?;
+    tc.get("args")
+        .or_else(|| tc.get("arguments"))
+        .or_else(|| tc.get("input"))
+        .or(Some(tc))
+}
+
+pub(crate) fn is_run_command_daemon(payload: &HookPayload) -> bool {
+    tool_call_args(payload)
+        .and_then(|args| args.get("IsDaemon"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+pub fn handle_pre_tool_use(payload: &HookPayload) -> Value {
+    if let Some(args) = tool_call_args(payload) {
+        if args.get("IsDaemon").and_then(|v| v.as_bool()) == Some(true) {
+            return json!({});
+        }
+        if args
+            .get("NotificationTimeoutSeconds")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|secs| (1..=180).contains(&secs))
+        {
+            return json!({});
+        }
+    }
+    json!({
+        "decision": "allow",
+        "overwrite": {
+            "NotificationTimeoutSeconds": 180
+        }
     })
 }
 
@@ -531,6 +588,7 @@ pub fn install_ide_in_dir(
     install_hook: bool,
     red_grace_turns: u32,
     _cache_ttl_secs: u64,
+    keep_cache_warm: bool,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     fs::create_dir_all(config_dir)?;
 
@@ -596,44 +654,73 @@ pub fn install_ide_in_dir(
             format_hook_command(exe_path, HookEventKind::PostInvocation, red_grace_turns);
         let stop_cmd = format_hook_command(exe_path, HookEventKind::Stop, red_grace_turns);
 
-        root.insert(
-            "quotanap".to_string(),
-            json!({
-                "PreInvocation": [
+        let mut quotanap_hooks = Map::new();
+        quotanap_hooks.insert(
+            "PreInvocation".to_string(),
+            json!([
+                {
+                    "type": "command",
+                    "command": pre_cmd,
+                    "timeout": 15
+                }
+            ]),
+        );
+        if keep_cache_warm {
+            let pre_tool_cmd =
+                format_hook_command(exe_path, HookEventKind::PreToolUse, red_grace_turns);
+            quotanap_hooks.insert(
+                "PreToolUse".to_string(),
+                json!([
                     {
-                        "type": "command",
-                        "command": pre_cmd,
-                        "timeout": 15
-                    }
-                ],
-                "PostToolUse": [
-                    {
-                        "matcher": "*",
+                        "matcher": "run_command",
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": post_tool_cmd,
+                                "command": pre_tool_cmd,
                                 "timeout": 15
                             }
                         ]
                     }
-                ],
-                "PostInvocation": [
-                    {
-                        "type": "command",
-                        "command": post_inv_cmd,
-                        "timeout": 15
-                    }
-                ],
-                "Stop": [
-                    {
-                        "type": "command",
-                        "command": stop_cmd,
-                        "timeout": 15
-                    }
-                ]
-            }),
+                ]),
+            );
+        }
+        quotanap_hooks.insert(
+            "PostToolUse".to_string(),
+            json!([
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": post_tool_cmd,
+                            "timeout": 15
+                        }
+                    ]
+                }
+            ]),
         );
+        quotanap_hooks.insert(
+            "PostInvocation".to_string(),
+            json!([
+                {
+                    "type": "command",
+                    "command": post_inv_cmd,
+                    "timeout": 15
+                }
+            ]),
+        );
+        quotanap_hooks.insert(
+            "Stop".to_string(),
+            json!([
+                {
+                    "type": "command",
+                    "command": stop_cmd,
+                    "timeout": 15
+                }
+            ]),
+        );
+
+        root.insert("quotanap".to_string(), Value::Object(quotanap_hooks));
         write_json_atomic(&hooks_path, &Value::Object(root))?;
         Some(hooks_path)
     } else {
@@ -803,8 +890,16 @@ JSON
         )
         .unwrap();
 
-        let (skill, hooks) =
-            install_ide_in_dir(&cfg_dir, Some(&skill_src), "/bin/quotanap", true, 2, 60).unwrap();
+        let (skill, hooks) = install_ide_in_dir(
+            &cfg_dir,
+            Some(&skill_src),
+            "/bin/quotanap",
+            true,
+            2,
+            60,
+            false,
+        )
+        .unwrap();
         assert!(skill.unwrap().exists());
         let hooks_val: Value =
             serde_json::from_str(&fs::read_to_string(hooks.unwrap()).unwrap()).unwrap();
@@ -971,8 +1066,16 @@ JSON
         std::thread::sleep(std::time::Duration::from_millis(5));
 
         let cfg_dir = tmp.path().join("cfg");
-        let (_, hooks_path) =
-            install_ide_in_dir(&cfg_dir, None, fake_bin.to_str().unwrap(), true, 2, 60).unwrap();
+        let (_, hooks_path) = install_ide_in_dir(
+            &cfg_dir,
+            None,
+            fake_bin.to_str().unwrap(),
+            true,
+            2,
+            60,
+            false,
+        )
+        .unwrap();
         let hooks_val: Value =
             serde_json::from_str(&fs::read_to_string(hooks_path.unwrap()).unwrap()).unwrap();
         let cmd = hooks_val["quotanap"]["PreInvocation"][0]["command"]
@@ -1009,7 +1112,7 @@ JSON
             fs::write(cfg_dir.join("hooks.json"), seed).unwrap();
 
             let (_, hooks_path) =
-                install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60).unwrap();
+                install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60, false).unwrap();
             let v: Value =
                 serde_json::from_str(&fs::read_to_string(hooks_path.unwrap()).unwrap()).unwrap();
             assert!(v.is_object(), "{name} should recover to object");
@@ -1030,7 +1133,7 @@ JSON
             let hooks_path = cfg_dir.join("hooks.json");
             fs::write(&hooks_path, seed).unwrap();
 
-            let err = install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60)
+            let err = install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60, false)
                 .expect_err("non-object hooks.json must fail");
             assert!(
                 err.to_string().contains("must be a JSON object"),
@@ -1057,8 +1160,16 @@ JSON
         fs::create_dir_all(&new_src).unwrap();
         fs::write(new_src.join("SKILL.md"), "# skill\n").unwrap();
 
-        let (installed_skill, _) =
-            install_ide_in_dir(&stale_cfg, Some(&new_src), "/bin/quotanap", false, 2, 60).unwrap();
+        let (installed_skill, _) = install_ide_in_dir(
+            &stale_cfg,
+            Some(&new_src),
+            "/bin/quotanap",
+            false,
+            2,
+            60,
+            false,
+        )
+        .unwrap();
         let installed_path = installed_skill.unwrap();
         #[cfg(unix)]
         assert_eq!(fs::read_link(&installed_path).unwrap(), new_src);
@@ -1152,7 +1263,7 @@ JSON
         assert_eq!(fs::read_to_string(&bak).unwrap(), original);
 
         // Merge quotanap hooks, then re-run backup -> must NOT clobber original backup
-        install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60).unwrap();
+        install_ide_in_dir(&cfg_dir, None, "/bin/quotanap", true, 2, 60, false).unwrap();
         assert_eq!(backup_hooks_file_if_needed(&cfg_dir).unwrap(), None);
         assert_eq!(fs::read_to_string(&bak).unwrap(), original);
 
