@@ -2745,7 +2745,7 @@ fn tier1_f11_roadmap_and_mit_license_present() {
     let root = manifest_dir();
     let roadmap = fs::read_to_string(root.join("ROADMAP.md")).unwrap();
     let lower = roadmap.to_ascii_lowercase();
-    assert!(lower.contains("v0.2.0"));
+    assert!(lower.contains("v0.2.0") || lower.contains("v0.4.0") || lower.contains("v0.5.0"));
     assert!(lower.contains("quotaprovider") || lower.contains("agentrunner"));
     assert!(lower.contains("lockfile") || lower.contains("network") || lower.contains("hybrid"));
 

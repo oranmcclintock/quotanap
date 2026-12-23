@@ -34,9 +34,13 @@ I did not want a bloated dashboard or three separate Python scripts glued togeth
 ### 2. Across the week (pace the budget)
 - **Weekly sprint planner (`quotanap plan` and `--pace`):** Learns how much weekly quota your sprints actually burn in a local append-only `history.jsonl`, shows whether you are `AHEAD`, `ON_TRACK`, or `OVER_BUDGET`, and dynamically scales your per-session cap so Monday does not eat Thursday.
 - **Velocity and spike breakers:** Trips Red early if a single session burns `15.0%` of your weekly limit, exceeds rolling burn velocity (`75.0%/hr` default, `45.0%/hr` for Carbon), or drops `8.0%` in one turn (`2.5x` dynamic Red floor).
+- **Session budget delta (`quotanap quota --json`):** Outputs `session_weekly_spent_pct` and `budget_remaining_pct` directly so scripts or agents can read live spend without manual math.
+- **Zero-terminal background daemon (`quotanap daemon start|stop|status`):** Run the watcher headlessly in the background (or enable `auto_daemon = true` / `quotanap init --daemon`) so initialized repos enforce caps without keeping a second terminal open.
 
 ### 3. When you still hit 0% (nap cleanly)
-- **Graceful handoff and wake:** Injects a 2-turn grace window to write `.quotanap/handoff.json`, commits WIP work onto a `wip/quotanap-...` branch off `main`, optionally runs a custom `on_checkpoint_cmd`, and schedules a native OS wake timer (`systemd --user`, macOS `launchd`, or Windows Task Scheduler) to pick back up after reset.
+- **Graceful handoff and wake:** Injects a 2-turn grace window to write `.quotanap/handoff.json`, auto-captures hybrid 0-token metadata (git branch, diff shortstat, transcript path) on `Stop`, commits WIP work onto a `wip/quotanap-...` branch off `main`, optionally runs a custom `on_checkpoint_cmd`, and schedules a native OS wake timer (`systemd --user`, macOS `launchd`, or Windows Task Scheduler) to pick back up after reset.
+- **Secret-safe WIP saves and cheap drift checks:** A pre-commit secret denylist excludes `.env*`, `*.pem`, `*.key`, and similar files before staging and logs a warning instead of aborting the Red save. On resume, a touched-file SHA-256 drift check compares only the files from the WIP commit and flags only the ones that changed, never dumping full diffs into context.
+- **Wake resilience:** Waits for network reconnect after waking from sleep, runs a reset-drift grace loop if the timer fires slightly early, holds a per-repo exclusive lockfile (`.quotanap/quotanap.lock`) to prevent overlapping watchers, and inhibits OS sleep during active headless slices.
 - **Model-agnostic handoff:** Because `.quotanap/handoff.json` is plain JSON on disk (and `on_checkpoint_cmd` receives `QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR`), you can pass the handoff to any other AI coding agent or local model (like Ollama, Aider, or OpenCode) to keep working while Antigravity naps.
 
 ## Hard rules it obeys
@@ -79,6 +83,9 @@ quotanap plan
 
 # 3. Watch your repo in a second terminal with weekly auto-pacing
 quotanap -d . --pace
+
+# Or run headlessly in the background (or pass --daemon to quotanap init)
+quotanap daemon start
 ```
 
 See [ROADMAP.md](ROADMAP.md) for what is planned next.

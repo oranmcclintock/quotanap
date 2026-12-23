@@ -332,6 +332,36 @@ pub fn resolve_hook_event(explicit: Option<HookEventKind>, payload: &HookPayload
     HookEventKind::PreInvocation
 }
 
+fn repo_has_auto_daemon_enabled(repo_root: &Path) -> bool {
+    let cfg_path = crate::config::repo_config_path(repo_root);
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = trimmed.split_once('=') else {
+            return false;
+        };
+        key.trim() == "auto_daemon" && val.trim() == "true"
+    })
+}
+
+fn spawn_auto_daemon_detached(repo_root: &Path, runtime_dir_override: Option<&Path>) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("quotanap"));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
+        .arg("start")
+        .arg("-d")
+        .arg(repo_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(rt) = runtime_dir_override {
+        cmd.arg("--runtime-dir").arg(rt);
+    }
+    let _ = cmd.spawn();
+}
+
 /// Executes the synchronous `quotanap hook` dispatcher without starting Tokio or spawning `agy`.
 /// Always fails open (`{}`) on `QUOTANAP_MANAGED`, malformed stdin, unwatched repos, or IPC errors.
 pub fn run_hook_sync(
@@ -344,11 +374,12 @@ pub fn run_hook_sync(
     }
 
     let runtime_dir = ipc::resolve_runtime_dir(runtime_dir_override);
-    if !crate::ipc::has_any_watcher_socket(&runtime_dir) {
-        return json!({});
-    }
+    let has_sockets = crate::ipc::has_any_watcher_socket(&runtime_dir);
 
     let payload: HookPayload = if raw_stdin.trim().is_empty() {
+        if !has_sockets {
+            return json!({});
+        }
         HookPayload::default()
     } else {
         match serde_json::from_str(raw_stdin) {
@@ -357,9 +388,20 @@ pub fn run_hook_sync(
         }
     };
 
-    let Some(socket_path) =
+    let socket_path = if has_sockets {
         ipc::discover_watcher_socket(&runtime_dir, Some(&payload.cwd), &payload.workspace_paths)
-    else {
+    } else {
+        None
+    };
+
+    let Some(socket_path) = socket_path else {
+        let cwd = payload.cwd.trim();
+        if !cwd.is_empty() {
+            let repo_path = Path::new(cwd);
+            if repo_has_auto_daemon_enabled(repo_path) {
+                spawn_auto_daemon_detached(repo_path, runtime_dir_override);
+            }
+        }
         return json!({});
     };
 

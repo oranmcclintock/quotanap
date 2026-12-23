@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,16 @@ pub struct HandoffState {
     pub completed: bool,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub touched_file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_diff_shortstat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
 }
 
 fn default_version() -> u32 {
@@ -60,6 +71,11 @@ impl HandoffState {
             last_commit_sha: None,
             completed: false,
             updated_at: Utc::now(),
+            excluded_secrets: Vec::new(),
+            touched_file_hashes: BTreeMap::new(),
+            git_branch: None,
+            git_diff_shortstat: None,
+            transcript_path: None,
         }
     }
 
@@ -181,4 +197,99 @@ pub enum SupervisorOutcome {
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
     },
+}
+
+/// Re-hashes only the recorded paths in `hashes` and returns paths whose SHA-256
+/// digest changed or that no longer exist on disk.
+pub fn detect_touched_file_drift(
+    repo_root: &Path,
+    hashes: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut drifted = Vec::new();
+    for (rel_path, expected_hash) in hashes {
+        let full_path = repo_root.join(rel_path);
+        match crate::git::sha256_file_hex(&full_path) {
+            Ok(actual_hash) if actual_hash.eq_ignore_ascii_case(expected_hash) => {}
+            _ => drifted.push(rel_path.clone()),
+        }
+    }
+    drifted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn deserializes_legacy_handoff_without_new_optional_fields() {
+        let legacy_json = r#"{
+            "version": 1,
+            "task_id": "t-1",
+            "goal": "ship feature",
+            "current_phase": "impl",
+            "completed_steps": ["step 1"],
+            "working_set": ["src/main.rs"],
+            "next_action": "run tests",
+            "blockers": [],
+            "conversation_id": null,
+            "last_commit_sha": "abc1234",
+            "completed": false,
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+
+        let state: HandoffState = serde_json::from_str(legacy_json).unwrap();
+        state.validate().unwrap();
+        assert!(state.excluded_secrets.is_empty());
+        assert!(state.touched_file_hashes.is_empty());
+        assert_eq!(state.git_branch, None);
+        assert_eq!(state.git_diff_shortstat, None);
+        assert_eq!(state.transcript_path, None);
+
+        // New empty/None fields should be omitted when serialized.
+        let serialized = serde_json::to_string(&state).unwrap();
+        assert!(!serialized.contains("excluded_secrets"));
+        assert!(!serialized.contains("touched_file_hashes"));
+        assert!(!serialized.contains("git_branch"));
+        assert!(!serialized.contains("git_diff_shortstat"));
+        assert!(!serialized.contains("transcript_path"));
+    }
+
+    #[test]
+    fn detect_touched_file_drift_reports_modified_and_missing_only() {
+        let tmp = TempDir::new().unwrap();
+        let unchanged = tmp.path().join("unchanged.txt");
+        let modified = tmp.path().join("modified.txt");
+        let deleted = tmp.path().join("deleted.txt");
+        let untracked = tmp.path().join("untracked.txt");
+
+        fs::write(&unchanged, "alpha").unwrap();
+        fs::write(&modified, "beta").unwrap();
+        fs::write(&deleted, "gamma").unwrap();
+        fs::write(&untracked, "delta").unwrap();
+
+        let mut hashes = BTreeMap::new();
+        hashes.insert(
+            "unchanged.txt".to_string(),
+            crate::git::sha256_file_hex(&unchanged).unwrap(),
+        );
+        hashes.insert(
+            "modified.txt".to_string(),
+            crate::git::sha256_file_hex(&modified).unwrap(),
+        );
+        hashes.insert(
+            "deleted.txt".to_string(),
+            crate::git::sha256_file_hex(&deleted).unwrap(),
+        );
+
+        fs::write(&modified, "beta-changed").unwrap();
+        fs::remove_file(&deleted).unwrap();
+        fs::write(&untracked, "delta-changed").unwrap();
+
+        let drifted = detect_touched_file_drift(tmp.path(), &hashes);
+        assert_eq!(
+            drifted,
+            vec!["deleted.txt".to_string(), "modified.txt".to_string()]
+        );
+    }
 }

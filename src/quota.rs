@@ -1,8 +1,10 @@
 #[cfg(test)]
 use std::ffi::OsStr;
+use std::future::Future;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -268,6 +270,69 @@ pub fn decide_quota(
         model: primary_model.to_string(),
         evaluation: primary_eval,
     })
+}
+
+/// Dyn-compatible provider trait for fetching quota usage data.
+pub trait QuotaProvider: Send + Sync {
+    fn fetch_usage(
+        &self,
+        timeout_secs: u64,
+        double_check: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<UsageData>> + Send + '_>>;
+}
+
+/// Default `QuotaProvider` backed by the `agy` CLI binary.
+#[derive(Debug, Clone)]
+pub struct AgyQuotaProvider {
+    pub agy_bin: String,
+}
+
+impl QuotaProvider for AgyQuotaProvider {
+    fn fetch_usage(
+        &self,
+        timeout_secs: u64,
+        double_check: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<UsageData>> + Send + '_>> {
+        Box::pin(fetch_usage(&self.agy_bin, timeout_secs, double_check))
+    }
+}
+
+/// Polls `fetch_usage(agy_bin, 10, false)` with bounded exponential backoff until
+/// it succeeds or `max_wait` elapses (useful after wake-from-sleep before Wi-Fi reconnects).
+pub async fn wait_for_network_ready(
+    agy_bin: &str,
+    max_wait: Duration,
+    initial_backoff: Duration,
+) -> Result<UsageData> {
+    let start = tokio::time::Instant::now();
+    let max_backoff = Duration::from_secs(30).max(initial_backoff);
+    let mut attempt: u32 = 0;
+
+    loop {
+        attempt = attempt.saturating_add(1);
+        match fetch_usage(agy_bin, 10, false).await {
+            Ok(data) => return Ok(data),
+            Err(err) => {
+                let elapsed = start.elapsed();
+                if elapsed >= max_wait {
+                    return Err(err.context(format!(
+                        "agy /usage not ready after {:?} ({attempt} attempt(s))",
+                        max_wait
+                    )));
+                }
+                let remaining = max_wait.saturating_sub(elapsed);
+                let delay =
+                    compute_retry_backoff(initial_backoff, attempt, max_backoff).min(remaining);
+                eprintln!(
+                    "[quotanap] waiting for network/agy readiness (attempt {attempt} failed: {err:#}); retrying in {}ms",
+                    delay.as_millis()
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
 }
 
 /// Invokes `agy -p "/usage" --output-format json` (0 tokens) and parses the quota groups.
@@ -721,5 +786,61 @@ mod tests {
         );
         assert_eq!(fallback, PathBuf::from("/nonexistent/quotanap-missing-agy"));
         assert_eq!(resolve_binary("   "), PathBuf::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_quota_provider_fetches_via_trait_object() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let script = tmp.path().join("mock-agy-ok.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat <<'EOF'\n{SAMPLE_USAGE_JSON}\nEOF\n"),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let provider: Box<dyn QuotaProvider> = Box::new(AgyQuotaProvider {
+            agy_bin: script.to_string_lossy().into_owned(),
+        });
+        let data = provider.fetch_usage(5, false).await.unwrap();
+        assert_eq!(data.groups.len(), 2);
+        assert_eq!(data.groups[0].name, GEMINI_GROUP);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_network_ready_recovers_after_initial_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let marker = tmp.path().join("attempt1.done");
+        let script = tmp.path().join("mock-agy-flaky.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ ! -f \"{}\" ]; then\n  touch \"{}\"\n  echo \"network unreachable\" >&2\n  exit 1\nfi\ncat <<'EOF'\n{SAMPLE_USAGE_JSON}\nEOF\n",
+                marker.display(),
+                marker.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let data = wait_for_network_ready(
+            &script.to_string_lossy(),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert!(marker.exists());
+        assert_eq!(data.groups.len(), 2);
     }
 }

@@ -139,6 +139,7 @@ pub fn build_resume_cmd(exe: &str, spec: &ResumeCmdSpec) -> Vec<String> {
         "--agy-bin".to_string(),
         spec.agy_bin.clone(),
         "--schedule-systemd".to_string(),
+        "--wait-for-network".to_string(),
     ];
 
     if spec.double_check {

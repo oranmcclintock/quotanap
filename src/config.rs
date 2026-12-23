@@ -22,6 +22,14 @@ pub const MAX_PLANNED_SPRINTS_PER_WEEK: u32 = 28;
 pub const DEFAULT_AUTO_PACE_WEEKLY: bool = false;
 pub const DEFAULT_KEEP_CACHE_WARM: bool = false;
 pub const DEFAULT_COMPACT_WARN_BYTES: u64 = 512_000;
+pub const DEFAULT_AUTO_DAEMON: bool = false;
+
+pub fn default_secret_denylist() -> Vec<String> {
+    crate::git::DEFAULT_SECRET_DENYLIST
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 fn default_planned_sprints_per_week() -> u32 {
     DEFAULT_PLANNED_SPRINTS_PER_WEEK
@@ -188,6 +196,8 @@ pub struct QuotanapConfig {
     pub on_checkpoint_cmd: Option<String>,
     pub keep_cache_warm: bool,
     pub compact_warn_bytes: u64,
+    pub secret_denylist: Vec<String>,
+    pub auto_daemon: bool,
 }
 
 impl Default for QuotanapConfig {
@@ -199,6 +209,8 @@ impl Default for QuotanapConfig {
             on_checkpoint_cmd: None,
             keep_cache_warm: DEFAULT_KEEP_CACHE_WARM,
             compact_warn_bytes: DEFAULT_COMPACT_WARN_BYTES,
+            secret_denylist: default_secret_denylist(),
+            auto_daemon: DEFAULT_AUTO_DAEMON,
         }
     }
 }
@@ -219,6 +231,8 @@ pub struct CliOverrides {
     pub pace: Option<bool>,
     pub keep_cache_warm: Option<bool>,
     pub compact_warn_bytes: Option<u64>,
+    pub secret_denylist: Option<Vec<String>>,
+    pub auto_daemon: Option<bool>,
 }
 
 impl QuotanapConfig {
@@ -264,6 +278,12 @@ impl QuotanapConfig {
         }
         if let Some(v) = cli.compact_warn_bytes {
             self.compact_warn_bytes = v;
+        }
+        if let Some(ref list) = cli.secret_denylist {
+            self.secret_denylist = list.clone();
+        }
+        if let Some(v) = cli.auto_daemon {
+            self.auto_daemon = v;
         }
     }
 
@@ -328,6 +348,10 @@ struct RawConfigFile {
     keep_cache_warm: Option<bool>,
     #[serde(default)]
     compact_warn_bytes: Option<u64>,
+    #[serde(default)]
+    secret_denylist: Option<Vec<String>>,
+    #[serde(default)]
+    auto_daemon: Option<bool>,
     burn: Option<RawBurnSection>,
     thresholds: Option<RawThresholdsSection>,
     runner: Option<RawRunnerSection>,
@@ -448,6 +472,12 @@ impl QuotanapConfig {
         if let Some(v) = raw.compact_warn_bytes {
             self.compact_warn_bytes = v;
         }
+        if let Some(list) = raw.secret_denylist {
+            self.secret_denylist = list;
+        }
+        if let Some(v) = raw.auto_daemon {
+            self.auto_daemon = v;
+        }
 
         Ok(())
     }
@@ -555,7 +585,8 @@ pub fn default_config_toml() -> &'static str {
      spike_runway_multiplier = 2.5\n\
      dangerously_skip_permissions = true\n\
      keep_cache_warm = false\n\
-     compact_warn_bytes = 512000\n\n\
+     compact_warn_bytes = 512000\n\
+     auto_daemon = false\n\n\
      [model_burn_rate_overrides]\n\
      carbon = 45.0\n"
 }
@@ -950,5 +981,40 @@ red = 0.10
         });
         assert!(!cfg.keep_cache_warm);
         assert_eq!(cfg.compact_warn_bytes, 1_024_000);
+    }
+
+    #[test]
+    fn secret_denylist_and_auto_daemon_backwards_compatible() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".quotanap")).unwrap();
+
+        // Legacy TOML without v0.4.0 fields defaults cleanly
+        fs::write(repo_config_path(&repo), "max_session_weekly_pct = 15.0\n").unwrap();
+        let legacy = load_config_with_global_override(&repo, None).unwrap();
+        assert!(!legacy.auto_daemon);
+        assert_eq!(legacy.secret_denylist, default_secret_denylist());
+
+        // Explicit TOML fields deserialize properly
+        fs::write(
+            repo_config_path(&repo),
+            "auto_daemon = true\nsecret_denylist = [\".env*\", \"*.secret\"]\n",
+        )
+        .unwrap();
+        let mut cfg = load_config_with_global_override(&repo, None).unwrap();
+        assert!(cfg.auto_daemon);
+        assert_eq!(
+            cfg.secret_denylist,
+            vec![".env*".to_string(), "*.secret".to_string()]
+        );
+
+        // CLI overrides win
+        cfg.apply_cli_overrides(&CliOverrides {
+            auto_daemon: Some(false),
+            secret_denylist: Some(vec!["*.key".to_string()]),
+            ..Default::default()
+        });
+        assert!(!cfg.auto_daemon);
+        assert_eq!(cfg.secret_denylist, vec!["*.key".to_string()]);
     }
 }

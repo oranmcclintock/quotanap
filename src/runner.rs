@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -41,7 +43,39 @@ pub enum WorkerOutcome {
     },
 }
 
+/// Dyn-compatible runner trait for executing a single supervised agent turn.
+pub trait AgentRunner: Send + Sync {
+    fn run_turn<'a>(
+        &'a self,
+        cfg: &'a RunConfig,
+        handoff: &'a HandoffState,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkerOutcome>> + Send + 'a>>;
+}
+
+/// Default `AgentRunner` backed by `run_supervised_turn`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AgyAgentRunner;
+
+impl AgentRunner for AgyAgentRunner {
+    fn run_turn<'a>(
+        &'a self,
+        cfg: &'a RunConfig,
+        handoff: &'a HandoffState,
+    ) -> Pin<Box<dyn Future<Output = Result<WorkerOutcome>> + Send + 'a>> {
+        Box::pin(run_supervised_turn(cfg, handoff))
+    }
+}
+
 pub fn build_prompt(handoff: &HandoffState, handoff_path: &Path, zone: QuotaZone) -> String {
+    build_prompt_with_drift(handoff, handoff_path, zone, &[])
+}
+
+pub fn build_prompt_with_drift(
+    handoff: &HandoffState,
+    handoff_path: &Path,
+    zone: QuotaZone,
+    drifted_files: &[String],
+) -> String {
     let working_set = if handoff.working_set.is_empty() {
         "(none specified)".to_string()
     } else {
@@ -61,7 +95,7 @@ pub fn build_prompt(handoff: &HandoffState, handoff_path: &Path, zone: QuotaZone
         _ => "",
     };
 
-    format!(
+    let mut prompt = format!(
         "You are executing one bounded autonomous work slice under quotanap.\n\
          Task ID: {task_id}\n\
          Goal: {goal}\n\
@@ -82,7 +116,16 @@ pub fn build_prompt(handoff: &HandoffState, handoff_path: &Path, zone: QuotaZone
         phase = handoff.current_phase,
         next_action = handoff.next_action,
         handoff_file = handoff_path.display(),
-    )
+    );
+
+    if !drifted_files.is_empty() {
+        prompt.push_str(&format!(
+            "\nDRIFT NOTICE: The following files changed since the last WIP commit. Re-read them before editing: {}",
+            drifted_files.join(", ")
+        ));
+    }
+
+    prompt
 }
 
 pub fn build_run_args(cfg: &RunConfig, prompt: &str) -> Vec<String> {
@@ -113,8 +156,11 @@ pub fn sanitize_prompt_for_batch_shim(prompt: &str) -> String {
 }
 
 pub async fn run_supervised_turn(cfg: &RunConfig, handoff: &HandoffState) -> Result<WorkerOutcome> {
+    let _sleep_guard = crate::inhibit::SleepInhibitGuard::acquire();
     let resolved_bin = crate::quota::resolve_binary(&cfg.agy_bin);
-    let prompt = build_prompt(handoff, &cfg.handoff_path, cfg.zone);
+    let drifted =
+        crate::schema::detect_touched_file_drift(&cfg.repo_dir, &handoff.touched_file_hashes);
+    let prompt = build_prompt_with_drift(handoff, &cfg.handoff_path, cfg.zone, &drifted);
     #[cfg(windows)]
     let prompt = if is_windows_batch_script(&resolved_bin) {
         sanitize_prompt_for_batch_shim(&prompt)
@@ -372,5 +418,36 @@ mod tests {
         let collapsed = sanitize_prompt_for_batch_shim("line1\r\nline2\nline3\rline4");
         assert_eq!(collapsed, "line1 line2 line3 line4");
         assert!(!collapsed.contains(['\r', '\n']));
+    }
+
+    #[test]
+    fn build_prompt_with_drift_matches_build_prompt_when_empty_and_appends_when_non_empty() {
+        let h = HandoffState::new(
+            "task-1".to_string(),
+            "Goal".to_string(),
+            "impl".to_string(),
+            "Do step".to_string(),
+            vec!["src/lib.rs".to_string()],
+        );
+        let path = Path::new(".quotanap/handoff.json");
+        let base = build_prompt(&h, path, QuotaZone::Green);
+        let empty_drift = build_prompt_with_drift(&h, path, QuotaZone::Green, &[]);
+        assert_eq!(base, empty_drift);
+        assert!(!empty_drift.contains("DRIFT NOTICE:"));
+
+        let drifted = vec!["src/quota.rs".to_string(), "src/runner.rs".to_string()];
+        let with_drift = build_prompt_with_drift(&h, path, QuotaZone::Green, &drifted);
+        assert!(with_drift.starts_with(&base));
+        assert!(with_drift.ends_with(
+            "\nDRIFT NOTICE: The following files changed since the last WIP commit. Re-read them before editing: src/quota.rs, src/runner.rs"
+        ));
+    }
+
+    #[test]
+    fn agy_agent_runner_is_dyn_compatible_trait_object() {
+        let runner: Box<dyn AgentRunner> = Box::new(AgyAgentRunner);
+        fn assert_send_sync<T: Send + Sync + ?Sized>() {}
+        assert_send_sync::<dyn AgentRunner>();
+        let _ = runner;
     }
 }

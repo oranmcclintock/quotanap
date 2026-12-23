@@ -81,6 +81,7 @@ pub struct WatcherConfig {
     pub dry_run: bool,
     pub keep_cache_warm: bool,
     pub compact_warn_bytes: u64,
+    pub secret_denylist: Vec<String>,
 }
 
 impl WatcherConfig {
@@ -106,6 +107,7 @@ impl WatcherConfig {
             dry_run: false,
             keep_cache_warm: crate::config::DEFAULT_KEEP_CACHE_WARM,
             compact_warn_bytes: crate::config::DEFAULT_COMPACT_WARN_BYTES,
+            secret_denylist: crate::config::default_secret_denylist(),
         }
     }
 
@@ -150,6 +152,7 @@ struct ConversationState {
     consecutive_heartbeats: u32,
     last_invocation_epoch: Option<i64>,
     last_transcript_bytes: Option<u64>,
+    last_transcript_path: Option<String>,
     warned_compact: bool,
     last_model_name: Option<String>,
 }
@@ -158,6 +161,8 @@ struct ConversationState {
 struct PostStopContext {
     repo_root: PathBuf,
     conversation_id: Option<String>,
+    transcript_path: Option<String>,
+    secret_denylist: Vec<String>,
     active_model: String,
     fallback_model: Option<String>,
     evaluation: Option<GroupEvaluation>,
@@ -529,6 +534,17 @@ impl WatcherState {
         if !payload.model_name.trim().is_empty() {
             self.active_model = payload.model_name.trim().to_string();
         }
+        if let Some(tp) = payload
+            .transcript_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            self.conversations
+                .entry(conv_key.clone())
+                .or_default()
+                .last_transcript_path = Some(tp.to_string());
+        }
 
         let handoff_path = self.cfg.repo_root.join(".quotanap").join("handoff.json");
 
@@ -889,6 +905,17 @@ impl WatcherState {
                                 })
                         })
                         .unwrap_or(0.0);
+                    let transcript_path = payload
+                        .transcript_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| {
+                            self.conversations
+                                .get(&conv_key)
+                                .and_then(|c| c.last_transcript_path.clone())
+                        });
                     post_stop_ctx = Some(PostStopContext {
                         repo_root: self.cfg.repo_root.clone(),
                         conversation_id: if payload.conversation_id.trim().is_empty() {
@@ -896,6 +923,8 @@ impl WatcherState {
                         } else {
                             Some(payload.conversation_id.trim().to_string())
                         },
+                        transcript_path,
+                        secret_denylist: self.cfg.secret_denylist.clone(),
                         active_model: self.active_model.clone(),
                         fallback_model: self.cfg.fallback_model.clone(),
                         evaluation: eval,
@@ -1315,6 +1344,14 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
     }
     cfg.repo_root = canonical_repo.clone();
 
+    let Some(repo_lock) = crate::lock::RepoLockGuard::try_acquire(&canonical_repo)? else {
+        bail!(
+            "repository '{}' is already watched or locked by another quotanap instance ({})",
+            canonical_repo.display(),
+            canonical_repo.join(".quotanap/quotanap.lock").display()
+        );
+    };
+
     let runtime_dir = ipc::resolve_runtime_dir(cfg.runtime_dir.as_deref());
     fs::create_dir_all(&runtime_dir).with_context(|| {
         format!(
@@ -1436,6 +1473,7 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
         cfg,
         listener,
         socket_guard,
+        repo_lock,
         state,
         control_rx,
     ));
@@ -1454,6 +1492,7 @@ async fn run_watcher_loop(
     cfg: WatcherConfig,
     listener: LocalIpcAsyncListener,
     socket_guard: SocketGuard,
+    repo_lock: crate::lock::RepoLockGuard,
     state: Arc<Mutex<WatcherState>>,
     mut control_rx: mpsc::UnboundedReceiver<ControlAction>,
 ) -> Result<()> {
@@ -1547,6 +1586,7 @@ async fn run_watcher_loop(
     }
 
     drop(socket_guard);
+    drop(repo_lock);
     Ok(())
 }
 
@@ -1724,7 +1764,7 @@ async fn run_post_stop_actions(ctx: PostStopContext, state: Arc<Mutex<WatcherSta
     let preferred = ctx.repo_root.join(".quotanap").join("handoff.json");
     let fallback = ctx.repo_root.join("handoff.json");
 
-    let (handoff, handoff_path) = if let Ok(h) = HandoffState::load(&preferred) {
+    let (mut handoff, handoff_path) = if let Ok(h) = HandoffState::load(&preferred) {
         (h, preferred.clone())
     } else if let Ok(h) = HandoffState::load(&fallback) {
         (h, fallback.clone())
@@ -1774,6 +1814,8 @@ async fn run_post_stop_actions(ctx: PostStopContext, state: Arc<Mutex<WatcherSta
         }
         (synth, preferred)
     };
+
+    finalize_post_stop_handoff(&ctx, &mut handoff, &handoff_path).await;
 
     if handoff.completed {
         if !ctx.dry_run {
@@ -1919,6 +1961,73 @@ async fn run_post_stop_actions(ctx: PostStopContext, state: Arc<Mutex<WatcherSta
             );
             guard.publish_snapshot(ts);
         }
+    }
+}
+
+async fn finalize_post_stop_handoff(
+    ctx: &PostStopContext,
+    handoff: &mut HandoffState,
+    handoff_path: &Path,
+) {
+    let mut dirty = false;
+
+    if handoff.transcript_path.is_none()
+        && let Some(ref tp) = ctx.transcript_path
+    {
+        handoff.transcript_path = Some(tp.clone());
+        dirty = true;
+    }
+
+    if crate::git::is_git_repo(&ctx.repo_root).await {
+        if let Ok(branch) = crate::git::current_branch(&ctx.repo_root).await {
+            handoff.git_branch = Some(branch);
+            dirty = true;
+        }
+        if let Some(shortstat) = crate::git::diff_shortstat(&ctx.repo_root).await {
+            handoff.git_diff_shortstat = Some(shortstat);
+            dirty = true;
+        }
+        if !ctx.dry_run && !handoff.completed {
+            let msg = format!(
+                "wip(quotanap): checkpoint {} [{}]",
+                handoff.task_id, handoff.current_phase
+            );
+            if let Ok(commit_res) = crate::git::commit_checkpoint_with_denylist(
+                &ctx.repo_root,
+                &msg,
+                &ctx.secret_denylist,
+            )
+            .await
+            {
+                if let Some(sha) = commit_res.commit_sha {
+                    handoff.last_commit_sha = Some(sha);
+                    dirty = true;
+                }
+                if !commit_res.excluded_secrets.is_empty() {
+                    let warning = format!(
+                        "Excluded potential secret(s) from WIP commit: {}",
+                        commit_res.excluded_secrets.join(", ")
+                    );
+                    if !handoff.blockers.contains(&warning) {
+                        handoff.blockers.push(warning);
+                    }
+                    handoff.excluded_secrets = commit_res.excluded_secrets;
+                    dirty = true;
+                }
+                for rel_path in &commit_res.touched_files {
+                    let full_path = ctx.repo_root.join(rel_path);
+                    if let Ok(digest) = crate::git::sha256_file_hex(&full_path) {
+                        handoff.touched_file_hashes.insert(rel_path.clone(), digest);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if dirty && !ctx.dry_run {
+        handoff.updated_at = Utc::now();
+        let _ = handoff.save_atomic(handoff_path);
     }
 }
 

@@ -23,7 +23,7 @@ use quotanap::planner::{
 };
 use quotanap::quota::{
     QuotaDecision, QuotaThresholds, QuotaZone, UsageRetryPolicy, decide_quota, fetch_usage,
-    fetch_usage_with_retry, model_to_group_name,
+    fetch_usage_with_retry, model_to_group_name, wait_for_network_ready,
 };
 use quotanap::runner::{RunConfig, WorkerOutcome, run_supervised_turn};
 use quotanap::schema::{HandoffState, SupervisorOutcome};
@@ -216,6 +216,10 @@ struct Cli {
 enum Commands {
     /// Poll agy /usage (0 tokens) and classify Green/Yellow/Red quota runway
     Quota {
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
         #[arg(long, default_value = "gemini-4-neon-medium")]
         model: String,
         #[arg(long)]
@@ -245,6 +249,9 @@ enum Commands {
         /// Register PreToolUse hook for prompt KV-cache warming (bootstrap mode)
         #[arg(long)]
         keep_cache_warm: bool,
+        /// Enable auto_daemon = true in .quotanap/config.toml (bootstrap mode)
+        #[arg(long)]
+        daemon: bool,
         /// Output path for v1 handoff JSON (legacy mode, defaults to handoff.json)
         #[arg(long)]
         handoff: Option<PathBuf>,
@@ -336,6 +343,41 @@ enum Commands {
         agy_bin: String,
         #[arg(short = 'd', long = "dir", default_value = ".")]
         dir: PathBuf,
+    },
+
+    /// Manage a detached background repository watcher daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum DaemonAction {
+    /// Spawn a detached background watcher for a repository
+    Start {
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        poll_secs: u64,
+        #[arg(long)]
+        keep_cache_warm: bool,
+    },
+    /// Stop the running background watcher for a repository
+    Stop {
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+    },
+    /// Query running/stopped status of the background watcher for a repository
+    Status {
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
     },
 }
 
@@ -479,6 +521,9 @@ struct RunArgs {
     cooldown_secs: u64,
     #[arg(long)]
     dry_run: bool,
+    /// Wait for network and agy /usage readiness with exponential backoff before polling
+    #[arg(long)]
+    wait_for_network: bool,
     #[arg(long, default_value = "agy")]
     agy_bin: String,
 }
@@ -520,6 +565,7 @@ fn default_run_args(handoff: PathBuf, repo: PathBuf, cli: &Cli) -> RunArgs {
         max_slices: 20,
         cooldown_secs: 2,
         dry_run: cli.dry_run,
+        wait_for_network: false,
         agy_bin: cli.agy_bin.clone(),
     }
 }
@@ -748,6 +794,8 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
 
     match command {
         Commands::Quota {
+            dir,
+            runtime_dir,
             model,
             fallback_model,
             yellow,
@@ -757,6 +805,8 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             agy_bin,
             json,
         } => run_async(run_quota_command(
+            dir,
+            runtime_dir,
             model,
             fallback_model,
             yellow,
@@ -771,6 +821,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             dir,
             red_grace_turns,
             keep_cache_warm,
+            daemon,
             handoff,
             task_id,
             goal,
@@ -781,6 +832,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             dir,
             red_grace_turns,
             keep_cache_warm,
+            daemon,
             handoff,
             task_id,
             goal,
@@ -875,6 +927,91 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             agy_bin,
             dir,
         )),
+
+        Commands::Daemon { action } => run_daemon_command(action),
+    }
+}
+
+fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
+    match action {
+        DaemonAction::Start {
+            dir,
+            runtime_dir,
+            poll_secs,
+            keep_cache_warm,
+        } => {
+            let repo_root = resolve_absolute_path(&dir)?;
+            let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
+            let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+            if ipc::connect_sync(&sock_path).is_ok() {
+                println!(
+                    "quotanap daemon already running for {} (socket: {})",
+                    repo_root.display(),
+                    sock_path.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            match quotanap::lock::RepoLockGuard::try_acquire(&repo_root)? {
+                None => {
+                    println!(
+                        "quotanap daemon or slice already active for {} (lockfile held)",
+                        repo_root.display()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(guard) => drop(guard),
+            }
+
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("quotanap"));
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("watch")
+                .arg("--plain")
+                .arg("-d")
+                .arg(&repo_root)
+                .arg("--poll-secs")
+                .arg(poll_secs.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(rt) = runtime_dir {
+                cmd.arg("--runtime-dir").arg(rt);
+            }
+            if keep_cache_warm {
+                cmd.arg("--keep-cache-warm");
+            }
+            let child = cmd.spawn()?;
+            println!(
+                "Started quotanap daemon (pid={}) for {}",
+                child.id(),
+                repo_root.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        DaemonAction::Stop { dir, runtime_dir } => {
+            run_control_command(dir, runtime_dir, ControlAction::Detach)
+        }
+        DaemonAction::Status { dir, runtime_dir } => {
+            let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
+            let repo_root = resolve_absolute_path(&dir)?;
+            let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+            match ipc::query_watcher_sync(
+                &sock_path,
+                &IpcRequest::Control {
+                    action: ControlAction::Status,
+                },
+                Duration::from_secs(2),
+            ) {
+                Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                    println!("running: {}", repo_root.display());
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                    Ok(ExitCode::SUCCESS)
+                }
+                _ => {
+                    println!("stopped: {}", repo_root.display());
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
     }
 }
 
@@ -944,6 +1081,7 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         dry_run: args.dry_run,
         keep_cache_warm: cfg_resolved.keep_cache_warm,
         compact_warn_bytes: cfg_resolved.compact_warn_bytes,
+        secret_denylist: cfg_resolved.secret_denylist,
     };
 
     let handle = spawn_watcher(cfg).await?;
@@ -1039,8 +1177,30 @@ async fn run_plan_command(
     Ok(ExitCode::SUCCESS)
 }
 
+fn build_quota_json(
+    decision: &QuotaDecision,
+    session_weekly_spent_pct: f64,
+    max_session_weekly_pct: f64,
+) -> Result<serde_json::Value> {
+    let mut val = serde_json::to_value(decision)?;
+    if let Some(obj) = val.as_object_mut() {
+        let remaining = (max_session_weekly_pct - session_weekly_spent_pct).max(0.0);
+        obj.insert(
+            "session_weekly_spent_pct".to_string(),
+            serde_json::json!(session_weekly_spent_pct),
+        );
+        obj.insert(
+            "budget_remaining_pct".to_string(),
+            serde_json::json!(remaining),
+        );
+    }
+    Ok(val)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_quota_command(
+    dir: PathBuf,
+    runtime_dir: Option<PathBuf>,
     model: String,
     fallback_model: Option<String>,
     yellow: f64,
@@ -1066,7 +1226,32 @@ async fn run_quota_command(
     )?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&decision)?);
+        let repo_root = resolve_absolute_path(&dir).unwrap_or(dir);
+        let cfg = load_config(&repo_root).unwrap_or_default();
+        let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
+        let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+        let (spent, cap) = match ipc::query_watcher_sync(
+            &sock_path,
+            &IpcRequest::Control {
+                action: ControlAction::Status,
+            },
+            Duration::from_secs(1),
+        ) {
+            Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                let s = resp
+                    .get("session_weekly_delta_pct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let c = resp
+                    .get("max_session_weekly_pct")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(cfg.burn.max_session_weekly_pct);
+                (s, c)
+            }
+            _ => (0.0, cfg.burn.max_session_weekly_pct),
+        };
+        let out = build_quota_json(&decision, spent, cap)?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         match &decision {
             QuotaDecision::Proceed { model, evaluation } => {
@@ -1111,6 +1296,20 @@ async fn run_loop(args: &RunArgs) -> Result<ExitCode> {
     }
 
     let repo_abs = resolve_absolute_path(&args.repo)?;
+    let _repo_lock = if !args.dry_run {
+        match quotanap::lock::RepoLockGuard::try_acquire(&repo_abs)? {
+            Some(guard) => Some(guard),
+            None => {
+                anyhow::bail!(
+                    "repository '{}' is already locked by another quotanap watcher or slice ({})",
+                    repo_abs.display(),
+                    repo_abs.join(".quotanap/quotanap.lock").display()
+                );
+            }
+        }
+    } else {
+        None
+    };
     let mut cfg_resolved = load_config(&repo_abs)?;
     let skip_perm_override = effective_skip_permissions_override(
         args.dangerously_skip_permissions,
@@ -1198,6 +1397,18 @@ fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
     norm_path.starts_with(&norm_dir)
 }
 
+const RESET_DRIFT_GRACE_MAX_SECS: i64 = 180;
+const RESET_DRIFT_MAX_RETRIES: u32 = 3;
+const RESET_DRIFT_POLL_SLEEP_SECS: u64 = 15;
+
+fn is_within_reset_drift_grace(
+    resume_at: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let delta = (resume_at - now).num_seconds();
+    delta > 0 && delta <= RESET_DRIFT_GRACE_MAX_SECS
+}
+
 async fn run_single_slice_with_policy(
     args: &RunArgs,
     repo_abs: &Path,
@@ -1230,18 +1441,27 @@ async fn run_single_slice_with_policy(
         base_backoff: Duration::from_millis(args.usage_retry_backoff_ms),
         max_backoff: Duration::from_secs(30),
     };
-    let usage_data = fetch_usage_with_retry(
-        &args.agy_bin,
-        args.usage_timeout_secs,
-        args.double_check,
-        retry_policy,
-    )
-    .await?;
-    let now = Utc::now();
+    let mut usage_data = if args.wait_for_network {
+        wait_for_network_ready(
+            &args.agy_bin,
+            Duration::from_secs(120),
+            Duration::from_secs(2),
+        )
+        .await?
+    } else {
+        fetch_usage_with_retry(
+            &args.agy_bin,
+            args.usage_timeout_secs,
+            args.double_check,
+            retry_policy,
+        )
+        .await?
+    };
+    let mut now = Utc::now();
     burn_tracker.record_usage(&usage_data, now);
 
     let primary_group = model_to_group_name(&args.model);
-    let Some(primary_policy) = evaluate_group_runtime_policy(
+    let mut primary_policy = match evaluate_group_runtime_policy(
         &usage_data,
         primary_group,
         &args.model,
@@ -1250,16 +1470,62 @@ async fn run_single_slice_with_policy(
         cli_max_burn_rate,
         burn_tracker,
         now,
-    ) else {
-        let _ = decide_quota(
-            &usage_data,
-            &args.model,
-            args.fallback_model.as_deref(),
-            thresholds,
-            now,
-        )?;
-        anyhow::bail!("failed to evaluate quota group '{primary_group}'");
+    ) {
+        Some(p) => p,
+        None => {
+            let _ = decide_quota(
+                &usage_data,
+                &args.model,
+                args.fallback_model.as_deref(),
+                thresholds,
+                now,
+            )?;
+            anyhow::bail!("failed to evaluate quota group '{primary_group}'");
+        }
     };
+
+    // Reset-drift grace loop: if quota reset is within 180s, poll briefly before
+    // giving up and scheduling another long sleep.
+    if !args.dry_run
+        && primary_policy.effective_zone == QuotaZone::Red
+        && is_within_reset_drift_grace(primary_policy.eval.resume_at, now)
+    {
+        for attempt in 1..=RESET_DRIFT_MAX_RETRIES {
+            eprintln!(
+                "[quotanap] reset-drift grace ({attempt}/{RESET_DRIFT_MAX_RETRIES}): reset is within {RESET_DRIFT_GRACE_MAX_SECS}s; sleeping {RESET_DRIFT_POLL_SLEEP_SECS}s and re-polling"
+            );
+            tokio::time::sleep(Duration::from_secs(RESET_DRIFT_POLL_SLEEP_SECS)).await;
+            if let Ok(fresh) = fetch_usage_with_retry(
+                &args.agy_bin,
+                args.usage_timeout_secs,
+                args.double_check,
+                retry_policy,
+            )
+            .await
+            {
+                now = Utc::now();
+                burn_tracker.record_usage(&fresh, now);
+                usage_data = fresh;
+                if let Some(updated_policy) = evaluate_group_runtime_policy(
+                    &usage_data,
+                    primary_group,
+                    &args.model,
+                    thresholds,
+                    burn_policy,
+                    cli_max_burn_rate,
+                    burn_tracker,
+                    now,
+                ) {
+                    primary_policy = updated_policy;
+                    if primary_policy.effective_zone != QuotaZone::Red
+                        || !is_within_reset_drift_grace(primary_policy.eval.resume_at, now)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     let (active_model, active_eval) = if primary_policy.effective_zone != QuotaZone::Red {
         (args.model.clone(), primary_policy.eval)
@@ -1550,6 +1816,7 @@ fn run_init_command(
     dir: PathBuf,
     red_grace_turns: u32,
     keep_cache_warm: bool,
+    daemon: bool,
     handoff: Option<PathBuf>,
     task_id: Option<String>,
     goal: Option<String>,
@@ -1605,9 +1872,30 @@ fn run_init_command(
                 if let Some(parent) = cfg_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&cfg_path, default_config_toml())?;
+                let content = if daemon {
+                    default_config_toml().replace("auto_daemon = false", "auto_daemon = true")
+                } else {
+                    default_config_toml().to_string()
+                };
+                fs::write(&cfg_path, content)?;
                 true
             } else {
+                if daemon {
+                    let existing = fs::read_to_string(&cfg_path)?;
+                    if existing.contains("auto_daemon = false") {
+                        fs::write(
+                            &cfg_path,
+                            existing.replace("auto_daemon = false", "auto_daemon = true"),
+                        )?;
+                    } else if !existing.contains("auto_daemon = true") {
+                        let mut updated = existing;
+                        if !updated.is_empty() && !updated.ends_with('\n') {
+                            updated.push('\n');
+                        }
+                        updated.push_str("auto_daemon = true\n");
+                        fs::write(&cfg_path, updated)?;
+                    }
+                }
                 false
             };
 
@@ -1927,6 +2215,7 @@ mod tests {
                 dir,
                 red_grace_turns,
                 keep_cache_warm,
+                daemon,
                 handoff,
                 task_id,
                 goal,
@@ -1937,6 +2226,7 @@ mod tests {
                 assert_eq!(dir, PathBuf::from("."));
                 assert_eq!(red_grace_turns, 2);
                 assert!(!keep_cache_warm);
+                assert!(!daemon);
                 assert_eq!(handoff, None);
                 assert_eq!(task_id, None);
                 assert_eq!(goal, None);
@@ -2032,6 +2322,7 @@ mod tests {
             tmp.path().to_path_buf(),
             2,
             false,
+            false,
             None,
             Some("task-1".to_string()),
             None,
@@ -2050,6 +2341,7 @@ mod tests {
             tmp.path().to_path_buf(),
             2,
             false,
+            false,
             Some(tmp.path().join("handoff.json")),
             None,
             None,
@@ -2065,6 +2357,7 @@ mod tests {
             missing_dir,
             2,
             false,
+            false,
             None,
             None,
             None,
@@ -2074,6 +2367,113 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_dir.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn cli_parses_daemon_subcommands_init_daemon_and_wait_for_network() {
+        let start = Cli::try_parse_from([
+            "quotanap",
+            "daemon",
+            "start",
+            "-d",
+            "/tmp/repo",
+            "--poll-secs",
+            "15",
+            "--keep-cache-warm",
+            "--runtime-dir",
+            "/tmp/rt",
+        ])
+        .unwrap();
+        match start.command {
+            Some(Commands::Daemon {
+                action:
+                    DaemonAction::Start {
+                        dir,
+                        runtime_dir,
+                        poll_secs,
+                        keep_cache_warm,
+                    },
+            }) => {
+                assert_eq!(dir, PathBuf::from("/tmp/repo"));
+                assert_eq!(runtime_dir, Some(PathBuf::from("/tmp/rt")));
+                assert_eq!(poll_secs, 15);
+                assert!(keep_cache_warm);
+            }
+            other => panic!("expected Daemon Start, got {other:?}"),
+        }
+
+        let stop = Cli::try_parse_from(["quotanap", "daemon", "stop", "-d", "/tmp/repo"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Some(Commands::Daemon {
+                action: DaemonAction::Stop { .. }
+            })
+        ));
+
+        let status = Cli::try_parse_from(["quotanap", "daemon", "status"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(Commands::Daemon {
+                action: DaemonAction::Status { .. }
+            })
+        ));
+
+        let init_daemon = Cli::try_parse_from(["quotanap", "init", "--daemon"]).unwrap();
+        match init_daemon.command {
+            Some(Commands::Init { daemon, .. }) => assert!(daemon),
+            other => panic!("expected Init, got {other:?}"),
+        }
+
+        let run_net = Cli::try_parse_from(["quotanap", "run", "--wait-for-network"]).unwrap();
+        match run_net.command {
+            Some(Commands::Run(r)) => assert!(r.wait_for_network),
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quota_json_includes_session_budget_delta_fields() {
+        let decision = QuotaDecision::Proceed {
+            model: "gemini-4-neon-medium".to_string(),
+            evaluation: quotanap::quota::GroupEvaluation {
+                group: "Gemini Models".to_string(),
+                zone: QuotaZone::Green,
+                remaining_fraction: 0.75,
+                constraining_bucket: "gemini-5h".to_string(),
+                constraining_window: "5h".to_string(),
+                resume_at: Utc::now(),
+            },
+        };
+        let out = build_quota_json(&decision, 4.5, 15.0).unwrap();
+        assert_eq!(out["session_weekly_spent_pct"], 4.5);
+        assert_eq!(out["budget_remaining_pct"], 10.5);
+
+        // Clamps negative remaining budget to 0.0
+        let over = build_quota_json(&decision, 20.0, 15.0).unwrap();
+        assert_eq!(over["session_weekly_spent_pct"], 20.0);
+        assert_eq!(over["budget_remaining_pct"], 0.0);
+    }
+
+    #[test]
+    fn reset_drift_grace_window_bounds() {
+        let now = Utc::now();
+        assert!(!is_within_reset_drift_grace(now, now));
+        assert!(!is_within_reset_drift_grace(
+            now - chrono::Duration::seconds(10),
+            now
+        ));
+        assert!(is_within_reset_drift_grace(
+            now + chrono::Duration::seconds(1),
+            now
+        ));
+        assert!(is_within_reset_drift_grace(
+            now + chrono::Duration::seconds(180),
+            now
+        ));
+        assert!(!is_within_reset_drift_grace(
+            now + chrono::Duration::seconds(181),
+            now
+        ));
     }
 
     #[cfg(unix)]
