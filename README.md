@@ -81,7 +81,7 @@ quotanap plan
 quotanap -d . --pace
 ```
 
-See [ROADMAP.md](ROADMAP.md) for what is planned next, and [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md) if you want an AI coding agent to install and wire it up for you.
+See [ROADMAP.md](ROADMAP.md) for what is planned next.
 
 ---
 
