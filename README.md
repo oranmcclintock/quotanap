@@ -2,17 +2,49 @@
 
 [![CI](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml/badge.svg)](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml)
 
-I kept hitting the 5h limit halfway through long multi-agent workflows on Antigravity (`agy` / IDE / App) and losing context or wasting tokens getting everything back up to speed, so I built `quotanap`. It sits in another terminal watching your repo, hooks into the IDE to save a handoff file and commit WIP changes before quota hits 0%, and sets an OS timer to pick back up after reset.
+**Stop burning 10x quota on cold caches and dead agent loops.**
+
+A tiny Rust TUI that sits in your second terminal, stretches your Antigravity (`agy` / IDE / App) quota, and puts your session to sleep cleanly when it runs dry.
 
 ![quotanap demo](assets/demo.gif)
 
-## Why it stays out of your way
+```text
+Weekly Quota Plan (Gemini Models)
+  Weekly Remaining        : 77.1%
+  Reset In                : 6d 21.5h
+  Pace Status             : OVER_BUDGET (-21.4% vs 98.5% expected)
+  Sprint Cost             : 17.8%/sprint (learned from 4 sprint(s))
+  Est. Sprints Left       : ~4.3
+  Daily Budget            : 11.2%/day
+  Recommended Session Cap : 19.6%
+```
 
-- Fast, non-blocking hooks (~3.6ms p95). The five hooks (`PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows). If a repo isn't watched or anything errors out, they immediately return `{}` with exit `0` so they never break your IDE.
-- 0-token quota checks. Uses `agy -p "/usage" --output-format json` (costs 0 tokens) with a 5s poll floor and exponential backoff if your network drops. No extra LLM API calls.
-- Weekly and Carbon burn guards. Trips Red if one session burns `15.0%` of your weekly limit (`--max-session-weekly-pct`) even when 5h is still Green. Also tracks rolling burn velocity (`75.0%/hr` default, `45.0%/hr` for Carbon (heavy model), `120s` min sample window) and single-turn spikes (`8.0%` drop, `2.5x` dynamic Red floor) so one big turn can't wipe the bucket before the 2-turn checkpoint grace window fires.
-- No `--agent` or prompt cache thrashing. Never passes `--agent` or `systemPrompt.append`, leaves prompts untouched while Green, and only warns once in Yellow.
-- KV-cache and 0-token burn-reduction guards. Pass `--keep-cache-warm` to keep the 5-minute prompt cache alive during long background commands (sets `NotificationTimeoutSeconds=180` on `run_command` and caps `Stop` keep-alive continuations at 3, always yielding to Red checkpoints). The watcher also tracks transcript size and cache warmth to show a 0-token UI-only `/compact` nudge before a cold re-prefill, and flags mid-thread model switches that can bust the prompt cache.
+## Why I built this
+
+I kept kicking off long Antigravity refactors, walking away for six minutes while a test suite ran, and coming back to a cold KV cache burning 10x quota. Other times a single runaway loop would wipe my weekly allowance on a Tuesday, or a session would die at 0% mid-edit and waste another chunk of tokens just getting back up to speed.
+
+I did not want a bloated dashboard or three separate Python scripts glued together. I wanted one fast Rust binary sitting in the corner of my screen that stretches my quota, paces my week, and hands off cleanly when the bucket empties.
+
+## What it does
+
+### 1. While you are building (stretch the quota)
+- **KV-cache heartbeat (`--keep-cache-warm`):** Keeps the 5-minute prompt cache alive during long background builds and test runs by injecting `NotificationTimeoutSeconds=180` on non-daemon `run_command` calls and chaining up to 3 guarded `Stop` keep-alive timers (always yielding immediately to Red checkpoints).
+- **0-token `/compact` and model-switch nudges:** Tracks transcript size (`fs::metadata().len()`) and mid-thread model switches locally, then surfaces inline UI warnings via Antigravity's `metadata.user_markdown` contract with `systemMessage: ""` so zero tokens are sent to the model.
+
+### 2. Across the week (pace the budget)
+- **Weekly sprint planner (`quotanap plan` and `--pace`):** Learns how much weekly quota your sprints actually burn in a local append-only `history.jsonl`, shows whether you are `AHEAD`, `ON_TRACK`, or `OVER_BUDGET`, and dynamically scales your per-session cap so Monday does not eat Thursday.
+- **Velocity and spike breakers:** Trips Red early if a single session burns `15.0%` of your weekly limit, exceeds rolling burn velocity (`75.0%/hr` default, `45.0%/hr` for Carbon), or drops `8.0%` in one turn (`2.5x` dynamic Red floor).
+
+### 3. When you still hit 0% (nap cleanly)
+- **Graceful handoff and wake:** Injects a 2-turn grace window to write `.quotanap/handoff.json`, commits WIP work onto a `wip/quotanap-...` branch off `main`, optionally runs a custom `on_checkpoint_cmd`, and schedules a native OS wake timer (`systemd --user`, macOS `launchd`, or Windows Task Scheduler) to pick back up after reset.
+- **Model-agnostic handoff:** Because `.quotanap/handoff.json` is plain JSON on disk (and `on_checkpoint_cmd` receives `QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR`), you can pass the handoff to any other AI coding agent or local model (like Ollama, Aider, or OpenCode) to keep working while Antigravity naps.
+
+## Hard rules it obeys
+
+- **0 tokens spent watching:** Polls `agy -p "/usage" --output-format json` on a 5s floor with exponential backoff. No extra LLM API calls.
+- **Never blocks your IDE:** Hooks run over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at <4ms p95 (`2.9ms` `PreInvocation`, `3.7ms` `PreToolUse`). If a repo is unwatched or anything errors out, it immediately returns `{}` with exit `0`.
+- **No prompt cache thrashing:** Never passes `--agent` or mutates prompts while Green.
+- **Zero runtime baggage:** Single compiled Rust binary with 6-target prebuilt releases (Linux, macOS, Windows x86_64/arm64). 100% local.
 
 ## Install and quick start
 
@@ -24,53 +56,33 @@ Requires the Antigravity `agy` CLI installed and logged in on `PATH` (plus `git`
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.sh | sh
 ```
 
-Or build from source:
-
-```sh
-cargo install --git https://github.com/oranmcclintock/quotanap --locked
-```
-
-Then wire up the hooks, `/quotanap` skill, and `.quotanap/config.toml` in your repo and start watching:
-
-```sh
-quotanap init
-quotanap -d /path/to/repo
-```
-
 ### Windows (PowerShell)
 
 ```powershell
 irm https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.ps1 | iex
 ```
 
-Or build from source (`cargo install --git https://github.com/oranmcclintock/quotanap --locked`), then:
-
-```powershell
-quotanap init
-quotanap -d C:\path\to\repo
-```
-
-## Headless runs
-
-You can also run a task headlessly in bounded slices. It auto-commits to `wip/quotanap-<task_id>` and schedules a native wake timer (`systemd --user`, `launchd`, or Windows Task Scheduler) when quota runs out. Headless slices pass `--dangerously-skip-permissions` to `agy` by default so unattended runs don't stall on prompts; pass `--no-skip-permissions` to disable it.
+Or build from source:
 
 ```sh
-quotanap "Refactor parser and add edge-case tests" -d /path/to/repo
-quotanap --resume -d /path/to/repo
-quotanap quota --json
-quotanap plan
+cargo install --git https://github.com/oranmcclintock/quotanap --locked
 ```
 
-## How it works
+### Run it in any repo
 
-1. Watcher and TUI (`quotanap -d <repo>`) holds quota state, burn-rate telemetry, weekly pace readout, and the local IPC server. Pass `--pace --sprints-per-week 4` to auto-size each session's weekly cap from your remaining weekly allowance and local sprint history (`history.jsonl`). Hotkeys: `c` (checkpoint now), `p` (poll now), `q` (detach). Use `--plain` for scrolling logs or `quotanap control -d <repo> {checkpoint|poll|status|detach}` from scripts.
-2. IDE hooks (`quotanap hook <event>`): `quotanap init` backs up `~/.gemini/config/hooks.json` to `hooks.json.bak` and merges the 5 hooks without touching your existing ones.
-3. Config precedence: built-in defaults -> `~/.config/quotanap/config.toml` (or `%APPDATA%\quotanap\config.toml`) -> `.quotanap/config.toml` -> CLI flags. You can also set an optional `on_checkpoint_cmd` in `.quotanap/config.toml` to run a detached custom command or failover hook after a verified Red checkpoint (`QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR` are set in its environment).
+```sh
+# 1. Wire up the hooks, /quotanap skill, and .quotanap/config.toml (backs up hooks.json first)
+quotanap init --keep-cache-warm
 
-## What's next
+# 2. Check your weekly sprint budget (0 tokens)
+quotanap plan
 
-See [ROADMAP.md](ROADMAP.md) for what's planned for v0.2.0.
+# 3. Watch your repo in a second terminal with weekly auto-pacing
+quotanap -d . --pace
+```
 
-## License
+See [ROADMAP.md](ROADMAP.md) for what is planned next, and [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md) if you want an AI coding agent to install and wire it up for you.
 
-MIT. See [LICENSE](LICENSE).
+---
+
+Built and dogfooded on Linux with Antigravity. If anything acts weird on macOS or Windows, open an issue. MIT License.
