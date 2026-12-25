@@ -608,6 +608,8 @@ pub struct WatcherSnapshot {
     pub is_stale: bool,
     #[serde(default)]
     pub burn_rate_pct_per_hr: Option<f64>,
+    #[serde(default)]
+    pub burn_history_x10: Vec<u64>,
     #[serde(default = "default_burn_rate_cap_pct_per_hr")]
     pub burn_rate_cap_pct_per_hr: f64,
     #[serde(default = "default_dynamic_red_pct")]
@@ -667,6 +669,7 @@ impl WatcherSnapshot {
             consecutive_poll_errors: 0,
             is_stale: false,
             burn_rate_pct_per_hr: None,
+            burn_history_x10: Vec::new(),
             burn_rate_cap_pct_per_hr,
             dynamic_red_pct,
             last_turn_delta_pct: None,

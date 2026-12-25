@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ use crate::telemetry::{
 use crate::wake::{self, ResolvedWakeBackend, ResumeCmdSpec, WakeBackend};
 
 const MAX_CONVERSATIONS: usize = 200;
+const MAX_BURN_HISTORY: usize = 30;
 const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
@@ -186,6 +187,7 @@ struct WatcherState {
     sprint_history: Vec<SprintRecord>,
     latest_usage: Option<UsageData>,
     burn_tracker: BurnTracker,
+    burn_history_x10: VecDeque<u64>,
     events: EventRingBuffer,
     conversations: HashMap<String, ConversationState>,
     active_conversation_id: Option<String>,
@@ -214,6 +216,7 @@ impl WatcherState {
             sprint_history,
             latest_usage: None,
             burn_tracker: BurnTracker::new(),
+            burn_history_x10: VecDeque::with_capacity(MAX_BURN_HISTORY),
             events: EventRingBuffer::new(MAX_EVENTS),
             conversations: HashMap::new(),
             active_conversation_id: None,
@@ -454,6 +457,7 @@ impl WatcherState {
             consecutive_poll_errors: self.consecutive_poll_errors,
             is_stale,
             burn_rate_pct_per_hr,
+            burn_history_x10: self.burn_history_x10.iter().copied().collect(),
             burn_rate_cap_pct_per_hr,
             dynamic_red_pct,
             last_turn_delta_pct,
@@ -483,7 +487,28 @@ impl WatcherState {
         self.last_poll_at = Some(now);
         self.last_poll_error = None;
 
-        let summary = if let Some(policy) = self.evaluate_runtime_policy(now) {
+        let policy = self.evaluate_runtime_policy(now);
+        let active_group = self.active_group().to_string();
+        let vel_opt = policy
+            .as_ref()
+            .and_then(|p| p.burn_rate_pct_per_hr)
+            .or_else(|| {
+                self.latest_usage.as_ref().and_then(|u| {
+                    self.burn_tracker
+                        .max_group_burn_rate_pct_per_hr(u, &active_group)
+                })
+            });
+        if let Some(vel) = vel_opt
+            && vel.is_finite()
+        {
+            if self.burn_history_x10.len() >= MAX_BURN_HISTORY {
+                self.burn_history_x10.pop_front();
+            }
+            self.burn_history_x10
+                .push_back((vel * 10.0).round().max(0.0) as u64);
+        }
+
+        let summary = if let Some(policy) = policy {
             let eval = &policy.eval;
             let burn_str = self
                 .burn_tracker
