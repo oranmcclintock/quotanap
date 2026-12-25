@@ -43,56 +43,55 @@ I did not want a bloated dashboard or three separate Python scripts glued togeth
 - **Wake resilience:** Waits for network reconnect after waking from sleep, runs a reset-drift grace loop if the timer fires slightly early, holds a per-repo exclusive lockfile (`.quotanap/quotanap.lock`) to prevent overlapping watchers, and inhibits OS sleep during active headless slices.
 - **Model-agnostic handoff:** Because `.quotanap/handoff.json` is plain JSON on disk (and `on_checkpoint_cmd` receives `QUOTANAP_HANDOFF_PATH` and `QUOTANAP_REPO_DIR`), you can pass the handoff to any other AI coding agent or local model (like Ollama, Aider, or OpenCode) to keep working while Antigravity naps.
 
-## How it compares
-
-| Tool | Type | Keeps 5-min KV cache warm | 0-token `/compact` & model-switch guards | Weekly pacing & checkpoint handoff |
-| :--- | :--- | :---: | :---: | :---: |
-| **antigravity-panel** | Passive VS Code sidebar | No | No | No |
-| **agy-powerline** | Passive statusline HUD | No | No | Display only |
-| **antigravity-cache-fix** | Python heartbeat hooks | Yes (180s) | No | No |
-| **quotanap** | Non-blocking Rust daemon + TUI (`<4ms` IPC) | Yes (guarded, 9-min cap) | Yes (`user_markdown`) | Yes (`plan`, `--pace`, WIP + wake) |
-
 ## Hard rules it obeys
 
 - **0 tokens spent watching:** Polls `agy -p "/usage" --output-format json` on a 5s floor with exponential backoff. No extra LLM API calls.
-- **Never blocks your IDE:** Hooks run over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at <4ms p95 (`2.9ms` `PreInvocation`, `3.7ms` `PreToolUse`). If a repo is unwatched or anything errors out, it immediately returns `{}` with exit `0`.
+- **Never blocks your IDE:** Hooks run over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) in ~6 ms. If a repo is unwatched or anything errors out, it immediately returns a non-blocking pass-through with exit `0`.
 - **No prompt cache thrashing:** Never passes `--agent` or mutates prompts while Green.
 - **Zero runtime baggage:** Single compiled Rust binary with 6-target prebuilt releases (Linux, macOS, Windows x86_64/arm64). 100% local.
 
 ## Benchmarks
 
-Every number below is reproducible locally from the `bench/` directory.
+Short version:
+- **22% less 5h quota burned** across a 6-minute build gap with `--keep-cache-warm` (measured end-to-end, including keep-alive turns).
+- **~10x faster than a bare Python hook** (~6 ms vs ~59 ms per hook call), so you never feel it in the IDE.
+- **0 tokens** sent to the model for `/compact` and model-switch warnings (`systemMessage == ""`).
 
-### Track B: Hook & IPC latency
+Every number below is reproducible locally from `bench/`.
 
-Run `bash bench/track_b_latency.sh` to measure end-to-end hook overhead against a minimal Python baseline:
+### 1. Quota saved across a 6-minute build (`--keep-cache-warm`)
 
-| Hook path | p50 | p95 | p99 |
+Tested on `gemini-4-neon-low` with a ~150 KB repo context and a 6-minute (360s) build command (3 interleaved control/treatment pairs = 6 runs, same 5h window):
+
+| Setup | Median 5h quota burned | Range (min - max) | Turn 3 reply time |
 | :--- | :---: | :---: | :---: |
-| Unwatched repo (fast exit) | 5.69 ms | 6.83 ms | 7.69 ms |
-| Watched Green `PreInvocation` | 6.19 ms | 7.56 ms | 8.35 ms |
-| Watched `PreToolUse` overwrite (`NotificationTimeoutSeconds=180`) | 6.29 ms | 7.89 ms | 8.51 ms |
-| Watched `Stop` guardrail | 6.15 ms | 7.82 ms | 8.80 ms |
-| Minimal Python baseline (`json.load` + `print("{}")`, no IPC) | 59.22 ms | 78.72 ms | 90.28 ms |
+| Default (cache expires cold) | 1.89% | 1.66% - 2.33% | 5.57 s |
+| With `--keep-cache-warm` | **1.47%** | 1.32% - 2.03% | 5.45 s |
+| **Savings** | **-22.3% less quota** | - | -0.11 s |
 
-### Track C: 0-token and safety invariants
+### 2. Hook speed (200 runs each)
 
-Run `bash bench/track_c_invariants.sh` to verify that `CompactAdvisory` and `ModelSwitch` nudges emit `systemMessage == ""` (0 tokens sent to the model), `Stop` keep-alives stop after 3 heartbeats, and Red-zone checkpoints always preempt keep-alives immediately.
+How much time `quotanap` adds to each IDE hook call compared to a minimal Python script that only parses stdin JSON and prints `{}`:
 
-### Track A: Live 6-minute cold-cache vs `--keep-cache-warm`
+| What ran | Typical (p50) | Slowest 5% (p95) |
+| :--- | :---: | :---: |
+| `quotanap` unwatched repo (instant exit) | **5.69 ms** | 6.83 ms |
+| `quotanap` watched `PreInvocation` | **6.19 ms** | 7.56 ms |
+| `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **6.29 ms** | 7.89 ms |
+| `quotanap` `Stop` guardrail check | **6.15 ms** | 7.82 ms |
+| Minimal Python script (no IPC) | 59.22 ms | 78.72 ms |
 
-Paired ABBA trials (`N=3` pairs / 6 runs on `gemini-4-neon-low`, ~150 KB repo context, 360s build gap inside the same 5h quota window, 0 rollovers, end-to-end 5h quota burn including keep-alive turns):
+### 3. Safety & 0-token checks
 
-| Arm | N | Median 5h Quota Burn | IQR | Min-Max | Turn 3 Latency Median |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Control (cold cache) | 3 | 1.89% | 0.34% | 1.66% - 2.33% | 5.57 s |
-| Treatment (`--keep-cache-warm`) | 3 | 1.47% | 0.36% | 1.32% - 2.03% | 5.45 s |
-| **Delta** | - | **-0.42 pp (-22.3%)** | - | - | -0.11 s |
+Run `bash bench/track_c_invariants.sh` to verify all 4 automated checks pass:
+- `/compact` and mid-thread model-switch nudges send `systemMessage == ""` (0 tokens to the model).
+- `Stop` keep-alives hard-stop after 3 heartbeats (9 min max).
+- Red quota always cancels keep-alives immediately so they never fight a checkpoint save.
 
-Reproduce locally:
+Reproduce all benchmarks locally:
 
 ```sh
-bash bench/run_all.sh --tracks a --pairs 3 --model gemini-4-neon-low
+bash bench/run_all.sh --tracks a,b,c --pairs 3 --model gemini-4-neon-low
 python3 bench/summarize.py
 ```
 
