@@ -1,10 +1,25 @@
 [package]
 name = "quotanap"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Quota-aware checkpoint-and-sleep supervisor for Antigravity CLI (agy)"
-license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/oranmcclintock/quotanap"
 repository = "https://github.com/oranmcclintock/quotanap"
+license = "MIT"
+keywords = ["cli", "tui", "ai-agents", "quota", "kv-cache"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 anyhow = "1"

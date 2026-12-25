@@ -5,6 +5,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.28.0"
 ci = "github"
 installers = ["shell", "powershell"]
+# Once oranmcclintock/homebrew-tap exists, add "homebrew" to installers above and uncomment:
+# tap = "oranmcclintock/homebrew-tap"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

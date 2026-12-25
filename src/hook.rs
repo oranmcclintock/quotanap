@@ -277,14 +277,14 @@ pub(crate) fn is_run_command_daemon(payload: &HookPayload) -> bool {
 pub fn handle_pre_tool_use(payload: &HookPayload) -> Value {
     if let Some(args) = tool_call_args(payload) {
         if args.get("IsDaemon").and_then(|v| v.as_bool()) == Some(true) {
-            return json!({});
+            return json!({ "decision": "allow" });
         }
         if args
             .get("NotificationTimeoutSeconds")
             .and_then(|v| v.as_i64())
             .is_some_and(|secs| (1..=180).contains(&secs))
         {
-            return json!({});
+            return json!({ "decision": "allow" });
         }
     }
     json!({
@@ -362,15 +362,24 @@ fn spawn_auto_daemon_detached(repo_root: &Path, runtime_dir_override: Option<&Pa
     let _ = cmd.spawn();
 }
 
+fn pass_through_response(event: Option<HookEventKind>) -> Value {
+    if event == Some(HookEventKind::PreToolUse) {
+        json!({ "decision": "allow" })
+    } else {
+        json!({})
+    }
+}
+
 /// Executes the synchronous `quotanap hook` dispatcher without starting Tokio or spawning `agy`.
-/// Always fails open (`{}`) on `QUOTANAP_MANAGED`, malformed stdin, unwatched repos, or IPC errors.
+/// Always returns a non-blocking pass-through (`{}` or `{"decision":"allow"}` for `PreToolUse`)
+/// on `QUOTANAP_MANAGED`, malformed stdin, unwatched repos, or IPC errors.
 pub fn run_hook_sync(
     raw_stdin: &str,
     explicit_event: Option<HookEventKind>,
     runtime_dir_override: Option<&Path>,
 ) -> Value {
     if is_managed_env() {
-        return json!({});
+        return pass_through_response(explicit_event);
     }
 
     let runtime_dir = ipc::resolve_runtime_dir(runtime_dir_override);
@@ -378,15 +387,17 @@ pub fn run_hook_sync(
 
     let payload: HookPayload = if raw_stdin.trim().is_empty() {
         if !has_sockets {
-            return json!({});
+            return pass_through_response(explicit_event);
         }
         HookPayload::default()
     } else {
         match serde_json::from_str(raw_stdin) {
             Ok(parsed) => parsed,
-            Err(_) => return json!({}),
+            Err(_) => return pass_through_response(explicit_event),
         }
     };
+
+    let event = resolve_hook_event(explicit_event, &payload);
 
     let socket_path = if has_sockets {
         ipc::discover_watcher_socket(&runtime_dir, Some(&payload.cwd), &payload.workspace_paths)
@@ -402,13 +413,12 @@ pub fn run_hook_sync(
                 spawn_auto_daemon_detached(repo_path, runtime_dir_override);
             }
         }
-        return json!({});
+        return pass_through_response(Some(event));
     };
 
-    let event = resolve_hook_event(explicit_event, &payload);
     let payload_value = match serde_json::to_value(&payload) {
         Ok(v) => v,
-        Err(_) => return json!({}),
+        Err(_) => return pass_through_response(Some(event)),
     };
     let request = IpcRequest::Hook {
         event,
@@ -417,7 +427,7 @@ pub fn run_hook_sync(
 
     match ipc::query_watcher_sync(&socket_path, &request, ipc::DEFAULT_IPC_TIMEOUT) {
         Ok(resp) if resp.is_object() => resp,
-        _ => json!({}),
+        _ => pass_through_response(Some(event)),
     }
 }
 

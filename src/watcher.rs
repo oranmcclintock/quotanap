@@ -753,7 +753,7 @@ impl WatcherState {
             }
             HookEventKind::PreToolUse => {
                 if !self.cfg.keep_cache_warm {
-                    json!({})
+                    json!({ "decision": "allow" })
                 } else {
                     let tool_name = payload
                         .tool_call
@@ -784,7 +784,7 @@ impl WatcherState {
                         );
                         handle_pre_tool_use(&payload)
                     } else {
-                        json!({})
+                        json!({ "decision": "allow" })
                     }
                 }
             }
@@ -3754,9 +3754,9 @@ JSON
             now,
             &notify,
         );
-        assert_eq!(resp_daemon, json!({}));
+        assert_eq!(resp_daemon, json!({ "decision": "allow" }));
 
-        // PreToolUse with valid NotificationTimeoutSeconds in 1..=180 -> pass-through {}
+        // PreToolUse with valid NotificationTimeoutSeconds in 1..=180 -> pass-through allow
         let (resp_valid, _) = st.handle_hook(
             HookEventKind::PreToolUse,
             HookPayload {
@@ -3771,7 +3771,7 @@ JSON
             now,
             &notify,
         );
-        assert_eq!(resp_valid, json!({}));
+        assert_eq!(resp_valid, json!({ "decision": "allow" }));
 
         // PreToolUse with missing or >180 NotificationTimeoutSeconds -> overwrite to 180
         let (resp_overwrite, _) = st.handle_hook(

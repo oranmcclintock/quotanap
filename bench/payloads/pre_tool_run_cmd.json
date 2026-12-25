@@ -1,0 +1,16 @@
+{
+  "conversationId": "bench-conv-001",
+  "cwd": "__REPO_DIR__",
+  "workspacePaths": ["__REPO_DIR__"],
+  "modelName": "gemini-4-neon-medium",
+  "hookEventName": "PreToolUse",
+  "toolCall": {
+    "id": "task-bench-1",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "./bench_build.sh",
+      "IsDaemon": false,
+      "WaitMsBeforeAsync": 5000
+    }
+  }
+}

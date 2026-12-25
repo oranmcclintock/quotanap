@@ -1,0 +1,8 @@
+{
+  "conversationId": "bench-conv-001",
+  "cwd": "__REPO_DIR__",
+  "workspacePaths": ["__REPO_DIR__"],
+  "modelName": "gemini-4-neon-medium",
+  "hookEventName": "PreInvocation",
+  "invocationNum": 0
+}
