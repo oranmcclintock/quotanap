@@ -125,18 +125,31 @@ Requires the Antigravity `agy` CLI installed and logged in on `PATH` (plus `git`
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.sh | sh
 ```
 
+Homebrew (macOS / Linux):
+
+```sh
+brew install oranmcclintock/tap/quotanap
+```
+
+Arch Linux (AUR):
+
+```sh
+yay -S quotanap-bin
+# or: paru -S quotanap-bin
+```
+
 ### Windows (PowerShell)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.ps1 | iex"
 ```
 
-Or install with `cargo-binstall` / build from source:
+Or install via Cargo (`crates.io` / `cargo-binstall`):
 
 ```sh
+cargo install quotanap
+# or prebuilt binary via cargo-binstall:
 cargo binstall quotanap
-# or from source:
-cargo install --git https://github.com/oranmcclintock/quotanap --locked
 ```
 
 ### Let `agy` install it for you

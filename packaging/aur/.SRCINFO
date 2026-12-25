@@ -1,0 +1,13 @@
+pkgbase = quotanap-bin
+	pkgdesc = Quota-aware checkpoint-and-sleep supervisor and TUI for Antigravity CLI (agy)
+	pkgver = 0.4.1
+	pkgrel = 1
+	url = https://github.com/oranmcclintock/quotanap
+	arch = x86_64
+	license = MIT
+	provides = quotanap
+	conflicts = quotanap
+	source = quotanap-bin-0.4.1.tar.xz::https://github.com/oranmcclintock/quotanap/releases/download/v0.4.1/quotanap-x86_64-unknown-linux-gnu.tar.xz
+	sha256sums = a96496e5d9dd4148c1d20dcd1a64e8939d7d82cbe9d22d6dab66b88b844cec01
+
+pkgname = quotanap-bin

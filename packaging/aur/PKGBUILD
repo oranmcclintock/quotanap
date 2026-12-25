@@ -1,0 +1,18 @@
+# Maintainer: Oran McClintock <oranmcclintock@users.noreply.github.com>
+pkgname=quotanap-bin
+pkgver=0.4.1
+pkgrel=1
+pkgdesc="Quota-aware checkpoint-and-sleep supervisor and TUI for Antigravity CLI (agy)"
+arch=('x86_64')
+url="https://github.com/oranmcclintock/quotanap"
+license=('MIT')
+provides=('quotanap')
+conflicts=('quotanap')
+source=("${pkgname}-${pkgver}.tar.xz::${url}/releases/download/v${pkgver}/quotanap-x86_64-unknown-linux-gnu.tar.xz")
+sha256sums=('a96496e5d9dd4148c1d20dcd1a64e8939d7d82cbe9d22d6dab66b88b844cec01')
+
+package() {
+  cd "${srcdir}/quotanap-x86_64-unknown-linux-gnu"
+  install -Dm755 "quotanap" "${pkgdir}/usr/bin/quotanap"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
