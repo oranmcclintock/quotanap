@@ -2737,7 +2737,7 @@ fn tier1_f11_readme_has_pitch_guarantees_quickstart_and_links() {
         lower.contains("never break") || lower.contains("exit `0`") || lower.contains("fail-open")
     );
     assert!(lower.contains("0-token") || lower.contains("zero-token") || lower.contains("0 token"));
-    assert!(lower.contains("weekly") && lower.contains("carbon"));
+    assert!(lower.contains("weekly") && (lower.contains("burn") || lower.contains("velocity")));
 }
 
 #[test]
