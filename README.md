@@ -53,46 +53,51 @@ I did not want a bloated dashboard or three separate Python scripts glued togeth
 ## Benchmarks
 
 Short version:
-- **22% less 5h quota burned** across a 6-minute build gap with `--keep-cache-warm` (measured end-to-end, including keep-alive turns).
-- **~10x faster than a bare Python hook** (~6 ms vs ~59 ms per hook call), so you never feel it in the IDE.
+- **Up to 39% less 5h quota burned** on `claude-sonnet-5-5-low` and **68% less** on `gemini-4-neon-low` across a 6-minute build gap with `--keep-cache-warm` (zero overlap between control and treatment ranges).
+- **11x-22x faster than a bare Python hook** (**1.88-3.77 ms** vs **41.58 ms** per hook call, warm page cache, no shell wrapper).
 - **0 tokens** sent to the model for `/compact` and model-switch warnings (`systemMessage == ""`).
 
-Every number below is reproducible locally from `bench/`.
+Every raw JSONL run, `manifest.json`, and watcher log is published in [`bench/published/20261225_v0.4.1/`](bench/published/20261225_v0.4.1/) and reproducible locally from `bench/`.
 
 ### 1. Quota saved across a 6-minute build (`--keep-cache-warm`)
 
-Tested on `gemini-4-neon-low` with a ~150 KB repo context and a 6-minute (360s) build command (3 interleaved control/treatment pairs = 6 runs, same 5h window):
+Deterministic 97 KB inline Rust fixture (identical Turn 1 input bytes across every trial, zero tool-call variance), 360s build gap, 2 interleaved ABBA pairs (4 runs) per model inside the same 5h window, measuring **Post-T1 5h quota burn** (Turn 2 + Turn 3, including keep-alive turns):
 
-| Setup | Median 5h quota burned | Range (min - max) | Turn 3 reply time |
+| Model | Control (cold cache) | With `--keep-cache-warm` | Post-T1 Savings | Total 5h Burn (Ctrl -> Treat) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`claude-sonnet-5-5-low`** | 14.88% (`14.44%-15.32%`) | **9.07%** (`8.59%-9.56%`) | **-39.0%** | 20.35% -> **14.55%** (-28.5%) |
+| **`gemini-4-neon-low`** | 0.59% (`0.53%-0.64%`) | **0.19%** (`0.12%-0.27%`) | **-67.8%** | 1.53% -> **0.84%** (-45.1%) |
+| **`gemini-4-neon-high`** *(high thinking)* | 0.20% (`0.19%-0.20%`) | 0.32% (`0.25%-0.38%`) | +0.12 pp *(see below)* | 0.43% -> 0.78% |
+
+*Honest note on `gemini-4-neon-high`:* High-thinking models spend ~2,400 thinking tokens per turn, which outweighs a 97 KB input cache miss. Use `--keep-cache-warm` on large contexts or models where input prefill dominates (like `claude-sonnet-5-5` or `gemini-4-neon-low`).
+
+### 2. Hook speed (200 runs each, warm page cache, `shell=False`)
+
+How much time `quotanap` adds to each IDE hook call compared to a standard `python3` script that only parses stdin JSON and prints `{}` (no IPC):
+
+| What ran | Typical (p50) | p95 | p99 |
 | :--- | :---: | :---: | :---: |
-| Default (cache expires cold) | 1.89% | 1.66% - 2.33% | 5.57 s |
-| With `--keep-cache-warm` | **1.47%** | 1.32% - 2.03% | 5.45 s |
-| **Savings** | **-22.3% less quota** | - | -0.11 s |
-
-### 2. Hook speed (200 runs each)
-
-How much time `quotanap` adds to each IDE hook call compared to a minimal Python script that only parses stdin JSON and prints `{}`:
-
-| What ran | Typical (p50) | Slowest 5% (p95) |
-| :--- | :---: | :---: |
-| `quotanap` unwatched repo (instant exit) | **5.69 ms** | 6.83 ms |
-| `quotanap` watched `PreInvocation` | **6.19 ms** | 7.56 ms |
-| `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **6.29 ms** | 7.89 ms |
-| `quotanap` `Stop` guardrail check | **6.15 ms** | 7.82 ms |
-| Minimal Python script (no IPC) | 59.22 ms | 78.72 ms |
+| `quotanap` unwatched repo (instant exit) | **1.88 ms** | 2.15 ms | 2.40 ms |
+| `quotanap` watched `PreInvocation` | **2.00 ms** | 2.34 ms | 2.41 ms |
+| `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **2.44 ms** | 4.70 ms | 5.00 ms |
+| `quotanap` `Stop` guardrail check | **3.77 ms** | 6.05 ms | 6.61 ms |
+| Minimal Python script (`json.load` + `print("{}")`, no IPC) | 41.58 ms | 59.54 ms | 70.59 ms |
 
 ### 3. Safety & 0-token checks
 
 Run `bash bench/track_c_invariants.sh` to verify all 4 automated checks pass:
 - `/compact` and mid-thread model-switch nudges send `systemMessage == ""` (0 tokens to the model).
-- `Stop` keep-alives hard-stop after 3 heartbeats (9 min max).
-- Red quota always cancels keep-alives immediately so they never fight a checkpoint save.
+- `PreToolUse` explicitly returns `decision == "allow"` and `overwrite.NotificationTimeoutSeconds == 180`.
+- `Stop` keep-alives hard-stop after 3 heartbeats (9 min max) and yield `{}` immediately in Red quota.
 
-Reproduce all benchmarks locally:
+Reproduce or audit all benchmarks locally:
 
 ```sh
-bash bench/run_all.sh --tracks a,b,c --pairs 3 --model gemini-4-neon-low
-python3 bench/summarize.py
+# Recompute tables from the published raw JSONL
+python3 bench/summarize.py --dir bench/published/20261225_v0.4.1
+
+# Or run fresh benchmarks yourself
+bash bench/run_all.sh --tracks a,b,c --pairs 2 --model gemini-4-neon-low
 ```
 
 ### When NOT to use `--keep-cache-warm`

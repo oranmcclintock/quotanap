@@ -59,7 +59,7 @@ for idx, (mod, const_name, risk_name) in enumerate(modules, start=1):
         "}",
         "",
     ]
-    for fn_i in range(1, 29):
+    for fn_i in range(1, 10):
         lines.extend([
             f"/// Evaluates step {fn_i} of `{mod}` under `{const_name}` guardrails.",
             f"/// If `epoch` regresses or `sequence` overflows, callers must surface `{risk_name}`.",
@@ -91,11 +91,48 @@ echo "[bench_build] Completed in $((END_TS - START_TS))s."
 EOF
 chmod +x "$FIXTURE_DIR/bench_build.sh"
 
-git -C "$FIXTURE_DIR" init -q
+git -C "$FIXTURE_DIR" init -q -b main
 git -C "$FIXTURE_DIR" config user.email "bench@quotanap.local"
 git -C "$FIXTURE_DIR" config user.name "quotanap-bench"
 git -C "$FIXTURE_DIR" add .
-git -C "$FIXTURE_DIR" commit -q -m "Initial deterministic benchmark fixture"
+GIT_AUTHOR_DATE="2025-01-01T00:00:00Z" \
+GIT_COMMITTER_DATE="2025-01-01T00:00:00Z" \
+  git -C "$FIXTURE_DIR" commit -q -m "Initial deterministic benchmark fixture"
 
-TOTAL_BYTES="$(du -sb "$FIXTURE_DIR/src" | awk '{print $1}')"
-echo "Generated fixture repo at $FIXTURE_DIR (src bytes: $TOTAL_BYTES)"
+META_OUT="$(python3 - "$FIXTURE_DIR" <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+fixture_dir = pathlib.Path(sys.argv[1])
+src_files = sorted((fixture_dir / "src").glob("mod_*.rs"))
+h = hashlib.sha256()
+total_bytes = 0
+for p in src_files:
+    data = p.read_bytes()
+    total_bytes += len(data)
+    h.update(p.name.encode("utf-8"))
+    h.update(b"\0")
+    h.update(data)
+    h.update(b"\0")
+
+git_sha = subprocess.check_output(
+    ["git", "-C", str(fixture_dir), "rev-parse", "HEAD"], text=True
+).strip()
+
+meta = {
+    "fixture_sha256": h.hexdigest(),
+    "fixture_bytes": total_bytes,
+    "fixture_git_sha": git_sha,
+    "module_count": len(src_files),
+}
+(fixture_dir / "fixture_meta.json").write_text(
+    json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+)
+print(f"fixture_sha256={meta['fixture_sha256']} fixture_bytes={meta['fixture_bytes']} fixture_git_sha={meta['fixture_git_sha']}")
+PY
+)"
+
+echo "Generated fixture repo at $FIXTURE_DIR ($META_OUT)"

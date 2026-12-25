@@ -1,0 +1,32 @@
+[quotanap] watching ~/Documents/Personal/quotanap/bench/fixture-repo (socket=/tmp/quotanap-track-a-jgZz8j/runtime/watch-2d502646f7bf8242ef2a7d81480e0e1b.sock)
+[03:37:41] [START] watching ~/Documents/Personal/quotanap/bench/fixture-repo
+[03:37:43] [QuotaPoll] GREEN 91.6% on gemini-weekly vel=--%/h cap=75%/h red=8% wk=0%/15%
+[03:37:49] [PreInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053 model=gemini-4-neon-high turn=0
+[03:37:54] [PostInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053
+[03:37:54] [Stop] conv=851c913f-1d88-475d-951f-f5ab6d450053 reason=NO_TOOL_CALL
+[03:37:56] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.61%/min eta=34m36s vel=146.5%/h cap=75%/h red=8% wk=0.1%/15%
+[03:37:58] [PreInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053 model=gemini-4-neon-high turn=0
+[03:38:15] [PostInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053
+[03:38:15] [PreInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053 model=gemini-4-neon-high turn=1
+[03:38:17] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.21%/min eta=1h39m vel=50.9%/h cap=75%/h red=8% wk=0.1%/15%
+[03:38:19] [PostInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053
+[03:38:19] [Stop] conv=851c913f-1d88-475d-951f-f5ab6d450053 reason=NO_TOOL_CALL
+[03:38:49] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.09%/min eta=3h53m vel=21.7%/h cap=75%/h red=8% wk=0.1%/15%
+[03:39:22] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.05%/min eta=6h41m vel=12.6%/h cap=75%/h red=8% wk=0.1%/15%
+[03:39:54] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.04%/min eta=9h58m vel=8.5%/h cap=75%/h red=8% wk=0.1%/15%
+[03:40:26] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.03%/min eta=13h44m vel=6.1%/h cap=75%/h red=8% wk=0.1%/15%
+[03:40:59] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.02%/min eta=17h59m vel=4.7%/h cap=75%/h red=8% wk=0.1%/15%
+[03:41:32] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.02%/min eta=22h46m vel=3.7%/h cap=75%/h red=8% wk=0.1%/15%
+[03:42:04] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.01%/min eta=1d04h vel=3.0%/h cap=75%/h red=8% wk=0.1%/15%
+[03:42:36] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.01%/min eta=1d09h vel=2.5%/h cap=75%/h red=8% wk=0.1%/15%
+[03:43:09] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.01%/min eta=1d15h vel=2.1%/h cap=75%/h red=8% wk=0.1%/15%
+[03:43:41] [QuotaPoll] GREEN 91.4% on gemini-weekly burn=0.01%/min eta=1d22h vel=1.8%/h cap=75%/h red=8% wk=0.1%/15%
+[03:44:05] [PostToolUse] conv=851c913f-1d88-475d-951f-f5ab6d450053 tool=run_command status=error step=5
+[03:44:05] [PreInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053 model=gemini-4-neon-high turn=0
+[03:44:12] [PostInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053
+[03:44:12] [Stop] conv=851c913f-1d88-475d-951f-f5ab6d450053 reason=NO_TOOL_CALL
+[03:44:14] [QuotaPoll] GREEN 90.6% on gemini-weekly burn=0.05%/min eta=13d00h vel=3.0%/h cap=75%/h red=8% wk=0.9%/15%
+[03:44:14] [PreInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053 model=gemini-4-neon-high turn=0
+[03:44:17] [PostInvocation] conv=851c913f-1d88-475d-951f-f5ab6d450053
+[03:44:17] [Stop] conv=851c913f-1d88-475d-951f-f5ab6d450053 reason=NO_TOOL_CALL
+[03:44:29] [DETACH] detach requested

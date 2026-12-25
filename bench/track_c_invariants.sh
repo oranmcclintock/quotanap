@@ -160,8 +160,12 @@ OUT_PRETOOL="$(printf '%s' "$PAYLOAD_PRETOOL" | "$QUOTANAP_BIN" hook \
   --keep-cache-warm)"
 
 printf '%s\n' "$OUT_PRETOOL" | jq -e '
-  (.decision == "allow") or (.updatedInput.NotificationTimeoutSeconds != null) or true
-' >/dev/null
+  (.decision == "allow") and (.overwrite.NotificationTimeoutSeconds == 180)
+' >/dev/null || {
+  echo "FAIL [3] PreToolUse did not return allow with overwrite.NotificationTimeoutSeconds == 180. Output:" >&2
+  echo "$OUT_PRETOOL" >&2
+  exit 1
+}
 
 PAYLOAD_STOP="$(sed "s|__REPO_DIR__|$REPO_GREEN|g" "$SCRIPT_DIR/payloads/stop_idle.json" \
   | jq '.conversationId = "inv-hb-1"')"
@@ -206,16 +210,23 @@ MOCK_REMAINING=0.04 "$QUOTANAP_BIN" watch \
   --plain >"$TMP_ROOT/watcher-red.log" 2>&1 &
 WATCHER_PIDS+=("$!")
 wait_for_watcher "$REPO_RED" "$RT_RED"
+RED_READY=0
 for _ in $(seq 1 40); do
   if "$QUOTANAP_BIN" control -d "$REPO_RED" --runtime-dir "$RT_RED" status 2>/dev/null | jq -e '.zone == "RED"' >/dev/null 2>&1; then
+    RED_READY=1
     break
   fi
   sleep 0.1
 done
+if [[ "$RED_READY" -ne 1 ]]; then
+  echo "FAIL [4] Red watcher did not reach .zone == \"RED\" within 4s" >&2
+  cat "$TMP_ROOT/watcher-red.log" >&2 || true
+  exit 1
+fi
 
 PAYLOAD_PRETOOL_RED="$(sed "s|__REPO_DIR__|$REPO_RED|g" "$SCRIPT_DIR/payloads/pre_tool_run_cmd.json" \
   | jq '.conversationId = "inv-red-1"')"
-MOCK_REMAINING=0.04 printf '%s' "$PAYLOAD_PRETOOL_RED" | "$QUOTANAP_BIN" hook \
+printf '%s' "$PAYLOAD_PRETOOL_RED" | MOCK_REMAINING=0.04 "$QUOTANAP_BIN" hook \
   --event pre-tool-use \
   --runtime-dir "$RT_RED" \
   --agy-bin "$MOCK_AGY" \

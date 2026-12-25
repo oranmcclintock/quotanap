@@ -1,5 +1,7 @@
 /target
 *.swp
 .DS_Store
+__pycache__/
+*.pyc
 bench/results/
 bench/fixture-repo/
