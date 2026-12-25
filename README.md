@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml/badge.svg)](https://github.com/oranmcclintock/quotanap/actions/workflows/ci.yml)
 
-A Rust supervisor and TUI for Antigravity (`agy` / IDE / App) that keeps the 5-minute KV cache warm across build gaps, paces weekly quota spend, and hands off sessions cleanly before you hit 0%. In local benchmarks across 6-minute build gaps, it cuts 5h quota burn by ~28% on Sonnet and ~45% on Gemini. You can run it as a background daemon or watch it live in a terminal.
+**Most of your Antigravity quota isn't burned by writing code. It's burned by letting the 5-minute prompt cache go cold.** `quotanap` is a single-binary Rust supervisor and TUI for Antigravity (`agy` / IDE / App) that keeps the cache warm across long builds (saving 28-45% total 5h quota in controlled tests), paces weekly quota spend, and saves a clean handoff before 0%. Run it as a background daemon or watch it live in a terminal.
 
 ![quotanap demo](assets/demo.gif)
 
