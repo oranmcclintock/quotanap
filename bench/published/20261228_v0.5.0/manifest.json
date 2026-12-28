@@ -1,0 +1,19 @@
+{
+  "run_id": "20261228T161523Z_ad183cc",
+  "started_at_utc": "2026-12-28T16:15:23Z",
+  "quotanap_version": "quotanap 0.5.0",
+  "git_sha": "ad183cc8f6a9aeed93952db00173571ad5d4fcfd",
+  "agy_version": "1.6.4",
+  "os": "Linux 7.3.10-6-omarchy x86_64",
+  "model": "gemini-4-neon-high",
+  "build_secs": 360,
+  "pairs": 2,
+  "fixture_sha256": "1b63f4cb348f382676cd674e6f13cd07b2f936a3fc59aa3eff713fc8f5c0bbe3",
+  "fixture_bytes": 97471,
+  "prompts": {
+    "turn1_instruction": "Below is the complete concatenated source of all 16 Rust modules in this repository. Do NOT call any tools. Count the number of modules and reply with ONLY that integer.",
+    "turn1_mode": "inline_concatenated_src_mod_rs",
+    "turn2": "Run ./bench_build.sh 360 and wait for it to finish. Reply with ONLY 'DONE'.",
+    "turn3": "Output ONLY minified JSON (<=40 tokens): {\"modules\":16,\"status\":\"ok\"}"
+  }
+}
