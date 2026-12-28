@@ -86,6 +86,10 @@ struct Cli {
     #[arg(short = 'd', long = "dir", default_value = ".")]
     dir: PathBuf,
 
+    /// Watch all git repositories dynamically via a single global watcher socket
+    #[arg(long)]
+    global: bool,
+
     /// Resume an existing .quotanap/handoff.json session headlessly
     #[arg(long)]
     resume: bool,
@@ -324,6 +328,8 @@ enum Commands {
         #[arg(short = 'd', long = "dir", default_value = ".")]
         dir: PathBuf,
         #[arg(long)]
+        global: bool,
+        #[arg(long)]
         runtime_dir: Option<PathBuf>,
         #[arg(value_parser = parse_control_action)]
         action: ControlAction,
@@ -354,10 +360,12 @@ enum Commands {
 
 #[derive(Subcommand, Debug, Clone)]
 enum DaemonAction {
-    /// Spawn a detached background watcher for a repository
+    /// Spawn a detached background watcher for a repository (or globally with --global)
     Start {
         #[arg(short = 'd', long = "dir", default_value = ".")]
         dir: PathBuf,
+        #[arg(long)]
+        global: bool,
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 30)]
@@ -365,17 +373,21 @@ enum DaemonAction {
         #[arg(long)]
         keep_cache_warm: bool,
     },
-    /// Stop the running background watcher for a repository
+    /// Stop the running background watcher for a repository (or globally with --global)
     Stop {
         #[arg(short = 'd', long = "dir", default_value = ".")]
         dir: PathBuf,
         #[arg(long)]
+        global: bool,
+        #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
-    /// Query running/stopped status of the background watcher for a repository
+    /// Query running/stopped status of the background watcher for a repository (or globally with --global)
     Status {
         #[arg(short = 'd', long = "dir", default_value = ".")]
         dir: PathBuf,
+        #[arg(long)]
+        global: bool,
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
     },
@@ -393,6 +405,8 @@ fn parse_control_action(raw: &str) -> Result<ControlAction, String> {
 struct WatchArgs {
     #[arg(short = 'd', long = "dir", default_value = ".")]
     dir: PathBuf,
+    #[arg(long)]
+    global: bool,
     #[arg(long)]
     plain: bool,
     #[arg(long, default_value_t = 30)]
@@ -764,6 +778,7 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
             }
             let watch_args = WatchArgs {
                 dir: target_dir,
+                global: cli.global,
                 plain: cli.plain,
                 poll_secs: cli.poll_secs,
                 yellow: cli.yellow,
@@ -908,9 +923,10 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
 
         Commands::Control {
             dir,
+            global,
             runtime_dir,
             action,
-        } => run_control_command(dir, runtime_dir, action),
+        } => run_control_command(dir, global, runtime_dir, action),
 
         Commands::Plan {
             model,
@@ -936,26 +952,41 @@ fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
     match action {
         DaemonAction::Start {
             dir,
+            global,
             runtime_dir,
             poll_secs,
             keep_cache_warm,
         } => {
             let repo_root = resolve_absolute_path(&dir)?;
             let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
-            let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+            let sock_path = if global {
+                ipc::global_watch_socket_path(&rt_dir)
+            } else {
+                ipc::watch_socket_path(&rt_dir, &repo_root)
+            };
+            let target_label = if global {
+                "GLOBAL".to_string()
+            } else {
+                repo_root.display().to_string()
+            };
             if ipc::connect_sync(&sock_path).is_ok() {
                 println!(
                     "quotanap daemon already running for {} (socket: {})",
-                    repo_root.display(),
+                    target_label,
                     sock_path.display()
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            match quotanap::lock::RepoLockGuard::try_acquire(&repo_root)? {
+            let lock_result = if global {
+                quotanap::lock::RepoLockGuard::try_acquire_at(&rt_dir.join("watch-global.lock"))?
+            } else {
+                quotanap::lock::RepoLockGuard::try_acquire(&repo_root)?
+            };
+            match lock_result {
                 None => {
                     println!(
                         "quotanap daemon or slice already active for {} (lockfile held)",
-                        repo_root.display()
+                        target_label
                     );
                     return Ok(ExitCode::SUCCESS);
                 }
@@ -964,11 +995,13 @@ fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
 
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("quotanap"));
             let mut cmd = std::process::Command::new(exe);
-            cmd.arg("watch")
-                .arg("--plain")
-                .arg("-d")
-                .arg(&repo_root)
-                .arg("--poll-secs")
+            cmd.arg("watch").arg("--plain");
+            if global {
+                cmd.arg("--global");
+            } else {
+                cmd.arg("-d").arg(&repo_root);
+            }
+            cmd.arg("--poll-secs")
                 .arg(poll_secs.to_string())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -983,17 +1016,28 @@ fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
             println!(
                 "Started quotanap daemon (pid={}) for {}",
                 child.id(),
-                repo_root.display()
+                target_label
             );
             Ok(ExitCode::SUCCESS)
         }
-        DaemonAction::Stop { dir, runtime_dir } => {
-            run_control_command(dir, runtime_dir, ControlAction::Detach)
-        }
-        DaemonAction::Status { dir, runtime_dir } => {
+        DaemonAction::Stop {
+            dir,
+            global,
+            runtime_dir,
+        } => run_control_command(dir, global, runtime_dir, ControlAction::Detach),
+        DaemonAction::Status {
+            dir,
+            global,
+            runtime_dir,
+        } => {
             let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
-            let repo_root = resolve_absolute_path(&dir)?;
-            let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+            let (sock_path, target_label) = if global {
+                (ipc::global_watch_socket_path(&rt_dir), "GLOBAL".to_string())
+            } else {
+                let repo_root = resolve_absolute_path(&dir)?;
+                let sock = ipc::watch_socket_path(&rt_dir, &repo_root);
+                (sock, repo_root.display().to_string())
+            };
             match ipc::query_watcher_sync(
                 &sock_path,
                 &IpcRequest::Control {
@@ -1002,12 +1046,12 @@ fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
                 Duration::from_secs(2),
             ) {
                 Ok(resp) if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                    println!("running: {}", repo_root.display());
+                    println!("running: {target_label}");
                     println!("{}", serde_json::to_string_pretty(&resp)?);
                     Ok(ExitCode::SUCCESS)
                 }
                 _ => {
-                    println!("stopped: {}", repo_root.display());
+                    println!("stopped: {target_label}");
                     Ok(ExitCode::from(1))
                 }
             }
@@ -1017,12 +1061,17 @@ fn run_daemon_command(action: DaemonAction) -> Result<ExitCode> {
 
 fn run_control_command(
     dir: PathBuf,
+    global: bool,
     runtime_dir: Option<PathBuf>,
     action: ControlAction,
 ) -> Result<ExitCode> {
     let rt_dir = ipc::resolve_runtime_dir(runtime_dir.as_deref());
-    let repo_root = resolve_absolute_path(&dir)?;
-    let sock_path = ipc::watch_socket_path(&rt_dir, &repo_root);
+    let sock_path = if global {
+        ipc::global_watch_socket_path(&rt_dir)
+    } else {
+        let repo_root = resolve_absolute_path(&dir)?;
+        ipc::watch_socket_path(&rt_dir, &repo_root)
+    };
     let resp = ipc::query_watcher_sync(
         &sock_path,
         &IpcRequest::Control { action },
@@ -1082,6 +1131,7 @@ async fn run_watch_command(args: WatchArgs) -> Result<ExitCode> {
         keep_cache_warm: cfg_resolved.keep_cache_warm,
         compact_warn_bytes: cfg_resolved.compact_warn_bytes,
         secret_denylist: cfg_resolved.secret_denylist,
+        global_mode: args.global,
     };
 
     let handle = spawn_watcher(cfg).await?;
@@ -2389,6 +2439,7 @@ mod tests {
                 action:
                     DaemonAction::Start {
                         dir,
+                        global: false,
                         runtime_dir,
                         poll_secs,
                         keep_cache_warm,

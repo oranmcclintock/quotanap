@@ -481,19 +481,22 @@ fn flush_plain_events(snapshot: &WatcherSnapshot, last_seq: &mut u64) {
 }
 
 async fn run_plain_stream(handle: WatcherHandle) -> Result<()> {
+    let mut rx = handle.subscribe();
+    let mut last_seq = 0u64;
+    let initial = rx.borrow().clone();
+    let target_label = if initial.global_mode {
+        "GLOBAL".to_string()
+    } else {
+        handle.repo_root.display().to_string()
+    };
     println!(
         "[quotanap] watching {} (socket={})",
-        handle.repo_root.display(),
+        target_label,
         handle.socket_path.display()
     );
     let _ = io::stdout().flush();
 
-    let mut rx = handle.subscribe();
-    let mut last_seq = 0u64;
-    {
-        let initial = rx.borrow().clone();
-        flush_plain_events(&initial, &mut last_seq);
-    }
+    flush_plain_events(&initial, &mut last_seq);
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -940,6 +943,14 @@ fn format_poll_status(snapshot: &WatcherSnapshot, now: DateTime<Utc>) -> String 
     }
 }
 
+fn format_repo_header(snapshot: &WatcherSnapshot) -> String {
+    if snapshot.global_mode {
+        format!("GLOBAL ({} repos)", snapshot.active_repos_count)
+    } else {
+        snapshot.repo_root.display().to_string()
+    }
+}
+
 fn format_velocity_metrics_line(snapshot: &WatcherSnapshot) -> String {
     let vel_tok = match snapshot.effective_burn_rate_pct_per_hr() {
         Some(v) => format!("vel:{v:.1}%/h"),
@@ -1121,10 +1132,7 @@ fn render_tiny_layout(
         }
         status_lines.push(Line::from(badge_spans));
     } else {
-        let repo_disp = truncate_left(
-            &snapshot.repo_root.display().to_string(),
-            area.width as usize,
-        );
+        let repo_disp = truncate_left(&format_repo_header(snapshot), area.width as usize);
         status_lines.push(Line::from(Span::styled(
             repo_disp,
             Style::default().fg(p.muted),
@@ -1227,6 +1235,16 @@ fn render_top_status_strip(
             Style::default().fg(z_color).add_modifier(Modifier::BOLD),
         ),
     ];
+
+    if snapshot.global_mode {
+        left_spans.push(Span::styled(" │ ", Style::default().fg(p.border)));
+        left_spans.push(Span::styled(
+            format_repo_header(snapshot),
+            Style::default()
+                .fg(p.cache_hot)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if !stale_badge.is_empty() {
         left_spans.push(Span::raw(" "));
@@ -1522,10 +1540,7 @@ fn render_pace_and_context_card(
     }
 
     let mut lines: Vec<Line> = Vec::new();
-    let repo_disp = truncate_left(
-        &snapshot.repo_root.display().to_string(),
-        inner.width as usize,
-    );
+    let repo_disp = truncate_left(&format_repo_header(snapshot), inner.width as usize);
     lines.push(Line::from(Span::styled(
         repo_disp,
         Style::default().fg(p.text).add_modifier(Modifier::BOLD),
@@ -1609,7 +1624,7 @@ fn render_compact_telemetry_card(
     now: DateTime<Utc>,
 ) {
     let repo_disp = truncate_left(
-        &snapshot.repo_root.display().to_string(),
+        &format_repo_header(snapshot),
         area.width.saturating_sub(16) as usize,
     );
     let block = Block::bordered()
@@ -2351,6 +2366,29 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn global_mode_renders_global_repo_count_in_header() {
+        let now = DateTime::parse_from_rfc3339("2026-12-28T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut snap = sample_snapshot(QuotaZone::Green, 0.72, Some(0.15));
+        snap.last_poll_at = Some(now);
+        snap.global_mode = true;
+        snap.active_repos_count = 3;
+
+        for (w, h) in [(120, 36), (80, 24), (50, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| render_ui_at(f, &snap, now))
+                .expect("global mode render must not panic");
+            let txt = buffer_text(&terminal);
+            assert!(
+                txt.contains("GLOBAL (3 repos)"),
+                "expected 'GLOBAL (3 repos)' in {w}x{h} render:\n{txt}"
+            );
         }
     }
 }

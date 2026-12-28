@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -83,6 +83,7 @@ pub struct WatcherConfig {
     pub keep_cache_warm: bool,
     pub compact_warn_bytes: u64,
     pub secret_denylist: Vec<String>,
+    pub global_mode: bool,
 }
 
 impl WatcherConfig {
@@ -109,6 +110,7 @@ impl WatcherConfig {
             keep_cache_warm: crate::config::DEFAULT_KEEP_CACHE_WARM,
             compact_warn_bytes: crate::config::DEFAULT_COMPACT_WARN_BYTES,
             secret_denylist: crate::config::default_secret_denylist(),
+            global_mode: false,
         }
     }
 
@@ -156,6 +158,7 @@ struct ConversationState {
     last_transcript_path: Option<String>,
     warned_compact: bool,
     last_model_name: Option<String>,
+    repo_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +193,7 @@ struct WatcherState {
     burn_history_x10: VecDeque<u64>,
     events: EventRingBuffer,
     conversations: HashMap<String, ConversationState>,
+    watched_repos: BTreeSet<PathBuf>,
     active_conversation_id: Option<String>,
     active_model: String,
     manual_checkpoint_armed: bool,
@@ -219,6 +223,7 @@ impl WatcherState {
             burn_history_x10: VecDeque::with_capacity(MAX_BURN_HISTORY),
             events: EventRingBuffer::new(MAX_EVENTS),
             conversations: HashMap::new(),
+            watched_repos: BTreeSet::new(),
             active_conversation_id: None,
             active_model,
             manual_checkpoint_armed: false,
@@ -475,6 +480,8 @@ impl WatcherState {
             terminated,
             cache_warm_remaining_secs,
             transcript_bytes,
+            global_mode: self.cfg.global_mode,
+            active_repos_count: self.watched_repos.len(),
         };
         let _ = self.snapshot_tx.send(snap);
     }
@@ -571,7 +578,47 @@ impl WatcherState {
                 .last_transcript_path = Some(tp.to_string());
         }
 
-        let handoff_path = self.cfg.repo_root.join(".quotanap").join("handoff.json");
+        if self.cfg.global_mode {
+            let resolved =
+                crate::ipc::resolve_git_repo_root(Some(&payload.cwd), &payload.workspace_paths);
+            if let Some(root) = resolved {
+                self.conversations
+                    .entry(conv_key.clone())
+                    .or_default()
+                    .repo_root = Some(root.clone());
+                self.watched_repos.insert(root);
+            }
+        }
+
+        let conv_repo_root: Option<PathBuf> = if self.cfg.global_mode {
+            self.conversations
+                .get(&conv_key)
+                .and_then(|c| c.repo_root.clone())
+        } else {
+            Some(self.cfg.repo_root.clone())
+        };
+        let repo_prefix = if self.cfg.global_mode {
+            conv_repo_root
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|name| format!("[{name}] "))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let handoff_path = conv_repo_root
+            .as_ref()
+            .map(|r| r.join(".quotanap").join("handoff.json"));
+        let handoff_path_display = handoff_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".quotanap/handoff.json".to_string());
+        let resume_dir_display = conv_repo_root
+            .as_deref()
+            .unwrap_or(&self.cfg.repo_root)
+            .display()
+            .to_string();
 
         let mut post_stop_ctx = None;
         let response = match event {
@@ -588,7 +635,10 @@ impl WatcherState {
                 self.push_event(
                     now,
                     TelemetryEventKind::PreInvocation,
-                    format!("conv={conv_key} model={}{turn_tag}", self.active_model),
+                    format!(
+                        "{repo_prefix}conv={conv_key} model={}{turn_tag}",
+                        self.active_model
+                    ),
                 );
 
                 // 0-token advisories (Ranks #3 & #4): model-switch thrash + /compact pre-TTL & bloat.
@@ -642,10 +692,18 @@ impl WatcherState {
                     }
                 }
                 if let Some(summary) = model_switch_event {
-                    self.push_event(now, TelemetryEventKind::ModelSwitch, summary);
+                    self.push_event(
+                        now,
+                        TelemetryEventKind::ModelSwitch,
+                        format!("{repo_prefix}{summary}"),
+                    );
                 }
                 if let Some(summary) = compact_event {
-                    self.push_event(now, TelemetryEventKind::CompactAdvisory, summary);
+                    self.push_event(
+                        now,
+                        TelemetryEventKind::CompactAdvisory,
+                        format!("{repo_prefix}{summary}"),
+                    );
                 }
 
                 let force_red = self.manual_checkpoint_armed || eval_zone == Some(QuotaZone::Red);
@@ -703,12 +761,12 @@ impl WatcherState {
                              (2) If inside a git repo, create a WIP checkpoint commit on a non-main branch; \
                              (3) Stop cleanly so quotanap can verify your handoff, notify you, and schedule auto-resume. \
                              If execution continues past the grace window, quotanap will hard-terminate the loop to protect remaining quota.",
-                            handoff_path.display(),
+                            handoff_path_display,
                         );
                         self.push_event(
                             now,
                             TelemetryEventKind::InjectRed,
-                            format!("conv={conv_key} checkpoint instruction injected (grace={red_grace_turns})"),
+                            format!("{repo_prefix}conv={conv_key} checkpoint instruction injected (grace={red_grace_turns})"),
                         );
                         inject_system_message(&msg)
                     } else if hit <= red_grace_turns {
@@ -717,12 +775,14 @@ impl WatcherState {
                         entry.terminated = true;
                         let msg = format!(
                             "[quotanap] Hard-stopped session ({reason}) after {red_grace_turns} grace turn(s) to prevent quota exhaustion. Resume with `/quotanap` or `quotanap -d {}`.",
-                            self.cfg.repo_root.display()
+                            resume_dir_display
                         );
                         self.push_event(
                             now,
                             TelemetryEventKind::Terminate,
-                            format!("conv={conv_key} hard-terminated after grace window"),
+                            format!(
+                                "{repo_prefix}conv={conv_key} hard-terminated after grace window"
+                            ),
                         );
                         terminate_hook_response(&msg)
                     }
@@ -742,13 +802,13 @@ impl WatcherState {
                             e.remaining_fraction * 100.0,
                             e.constraining_bucket,
                             e.resume_at.to_rfc3339(),
-                            handoff_path.display()
+                            handoff_path_display
                         );
                         self.push_event(
                             now,
                             TelemetryEventKind::InjectYellow,
                             format!(
-                                "conv={conv_key} yellow warning ({:.1}% on {})",
+                                "{repo_prefix}conv={conv_key} yellow warning ({:.1}% on {})",
                                 e.remaining_fraction * 100.0,
                                 e.constraining_bucket
                             ),
@@ -805,7 +865,7 @@ impl WatcherState {
                         self.push_event(
                             now,
                             TelemetryEventKind::PreToolUse,
-                            format!("conv={conv_key} tool=run_command id={task_id}"),
+                            format!("{repo_prefix}conv={conv_key} tool=run_command id={task_id}"),
                         );
                         handle_pre_tool_use(&payload)
                     } else {
@@ -817,7 +877,7 @@ impl WatcherState {
                 self.push_event(
                     now,
                     TelemetryEventKind::PostInvocation,
-                    format!("conv={conv_key}"),
+                    format!("{repo_prefix}conv={conv_key}"),
                 );
                 let terminated = {
                     let entry = self.conversations.entry(conv_key.clone()).or_default();
@@ -833,7 +893,7 @@ impl WatcherState {
                 if terminated {
                     let msg = format!(
                         "[quotanap] Hard-stopped session after grace window. Resume with `/quotanap` or `quotanap -d {}`.",
-                        self.cfg.repo_root.display()
+                        resume_dir_display
                     );
                     terminate_hook_response(&msg)
                 } else {
@@ -860,7 +920,9 @@ impl WatcherState {
                 self.push_event(
                     now,
                     TelemetryEventKind::PostToolUse,
-                    format!("conv={conv_key} tool={tool_name} status={status}{step_str}"),
+                    format!(
+                        "{repo_prefix}conv={conv_key} tool={tool_name} status={status}{step_str}"
+                    ),
                 );
                 let entry = self.conversations.entry(conv_key.clone()).or_default();
                 entry.last_seen_epoch = now.timestamp();
@@ -884,7 +946,7 @@ impl WatcherState {
                 self.push_event(
                     now,
                     TelemetryEventKind::Stop,
-                    format!("conv={conv_key} reason={reason}"),
+                    format!("{repo_prefix}conv={conv_key} reason={reason}"),
                 );
 
                 let awaiting = self
@@ -941,38 +1003,42 @@ impl WatcherState {
                                 .get(&conv_key)
                                 .and_then(|c| c.last_transcript_path.clone())
                         });
-                    post_stop_ctx = Some(PostStopContext {
-                        repo_root: self.cfg.repo_root.clone(),
-                        conversation_id: if payload.conversation_id.trim().is_empty() {
-                            self.active_conversation_id.clone()
-                        } else {
-                            Some(payload.conversation_id.trim().to_string())
-                        },
-                        transcript_path,
-                        secret_denylist: self.cfg.secret_denylist.clone(),
-                        active_model: self.active_model.clone(),
-                        fallback_model: self.cfg.fallback_model.clone(),
-                        evaluation: eval,
-                        thresholds: self.cfg.thresholds,
-                        agy_bin: self.cfg.agy_bin.clone(),
-                        notify_bin: self.cfg.notify_bin.clone(),
-                        wake_backend,
-                        wake_dir: wake_dir_ref.map(Path::to_path_buf),
-                        on_checkpoint_cmd: self.cfg.on_checkpoint_cmd.clone(),
-                        history_path: self.cfg.history_path.clone(),
-                        active_group,
-                        duration_secs,
-                        session_five_hour_used_pct,
-                        session_weekly_used_pct,
-                        dry_run: self.cfg.dry_run,
-                    });
+                    if let Some(target_repo_root) = conv_repo_root.clone() {
+                        post_stop_ctx = Some(PostStopContext {
+                            repo_root: target_repo_root,
+                            conversation_id: if payload.conversation_id.trim().is_empty() {
+                                self.active_conversation_id.clone()
+                            } else {
+                                Some(payload.conversation_id.trim().to_string())
+                            },
+                            transcript_path,
+                            secret_denylist: self.cfg.secret_denylist.clone(),
+                            active_model: self.active_model.clone(),
+                            fallback_model: self.cfg.fallback_model.clone(),
+                            evaluation: eval,
+                            thresholds: self.cfg.thresholds,
+                            agy_bin: self.cfg.agy_bin.clone(),
+                            notify_bin: self.cfg.notify_bin.clone(),
+                            wake_backend,
+                            wake_dir: wake_dir_ref.map(Path::to_path_buf),
+                            on_checkpoint_cmd: self.cfg.on_checkpoint_cmd.clone(),
+                            history_path: self.cfg.history_path.clone(),
+                            active_group,
+                            duration_secs,
+                            session_five_hour_used_pct,
+                            session_weekly_used_pct,
+                            dry_run: self.cfg.dry_run,
+                        });
+                    }
                     json!({})
                 } else {
                     let red_hits = self.conversations.get(&conv_key).map_or(0, |c| c.red_hits);
-                    let handoff_just_written = fs::metadata(&handoff_path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .is_some_and(|mtime| DateTime::<Utc>::from(mtime) >= self.started_at);
+                    let handoff_just_written = handoff_path.as_ref().is_some_and(|p| {
+                        fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .is_some_and(|mtime| DateTime::<Utc>::from(mtime) >= self.started_at)
+                    });
 
                     if !self.cfg.keep_cache_warm
                         || eval_zone == Some(QuotaZone::Red)
@@ -1005,7 +1071,9 @@ impl WatcherState {
                             self.push_event(
                                 now,
                                 TelemetryEventKind::CacheHeartbeat,
-                                format!("conv={conv_key} heartbeat #{count}/3 task={task_id}"),
+                                format!(
+                                    "{repo_prefix}conv={conv_key} heartbeat #{count}/3 task={task_id}"
+                                ),
                             );
                             json!({
                                 "decision": "continue",
@@ -1062,6 +1130,11 @@ impl WatcherState {
         extra.insert(
             "repo_root".to_string(),
             Value::String(self.cfg.repo_root.display().to_string()),
+        );
+        extra.insert("global_mode".to_string(), json!(self.cfg.global_mode));
+        extra.insert(
+            "active_repos_count".to_string(),
+            json!(self.watched_repos.len()),
         );
         extra.insert(
             "active_model".to_string(),
@@ -1369,14 +1442,6 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
     }
     cfg.repo_root = canonical_repo.clone();
 
-    let Some(repo_lock) = crate::lock::RepoLockGuard::try_acquire(&canonical_repo)? else {
-        bail!(
-            "repository '{}' is already watched or locked by another quotanap instance ({})",
-            canonical_repo.display(),
-            canonical_repo.join(".quotanap/quotanap.lock").display()
-        );
-    };
-
     let runtime_dir = ipc::resolve_runtime_dir(cfg.runtime_dir.as_deref());
     fs::create_dir_all(&runtime_dir).with_context(|| {
         format!(
@@ -1385,8 +1450,33 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
         )
     })?;
 
-    let socket_path = ipc::watch_socket_path(&runtime_dir, &canonical_repo);
-    let metadata_path = ipc::watch_metadata_path(&runtime_dir, &canonical_repo);
+    let (repo_lock, socket_path, metadata_path) = if cfg.global_mode {
+        let lock_path = runtime_dir.join("watch-global.lock");
+        let Some(lock) = crate::lock::RepoLockGuard::try_acquire_at(&lock_path)? else {
+            bail!(
+                "global quotanap watcher is already running ({})",
+                lock_path.display()
+            );
+        };
+        (
+            lock,
+            ipc::global_watch_socket_path(&runtime_dir),
+            ipc::global_watch_metadata_path(&runtime_dir),
+        )
+    } else {
+        let Some(lock) = crate::lock::RepoLockGuard::try_acquire(&canonical_repo)? else {
+            bail!(
+                "repository '{}' is already watched or locked by another quotanap instance ({})",
+                canonical_repo.display(),
+                canonical_repo.join(".quotanap/quotanap.lock").display()
+            );
+        };
+        (
+            lock,
+            ipc::watch_socket_path(&runtime_dir, &canonical_repo),
+            ipc::watch_metadata_path(&runtime_dir, &canonical_repo),
+        )
+    };
 
     #[cfg(unix)]
     let listener = {
@@ -1466,12 +1556,16 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
 
     let meta = WatcherMetadata {
         pid: std::process::id(),
-        repo_root: canonical_repo.display().to_string(),
+        repo_root: if cfg.global_mode {
+            "GLOBAL".to_string()
+        } else {
+            canonical_repo.display().to_string()
+        },
         started_at: Utc::now().to_rfc3339(),
     };
     write_metadata_atomic(&metadata_path, &meta)?;
 
-    let initial_snap = WatcherSnapshot::initial(
+    let mut initial_snap = WatcherSnapshot::initial(
         canonical_repo.clone(),
         cfg.model.clone(),
         model_to_group_name(&cfg.model).to_string(),
@@ -1479,6 +1573,7 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
         cfg.thresholds.red,
         cfg.red_grace_turns,
     );
+    initial_snap.global_mode = cfg.global_mode;
     let (snapshot_tx, snapshot_rx) = watch::channel(initial_snap);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
 
@@ -1486,11 +1581,12 @@ pub async fn spawn_watcher(mut cfg: WatcherConfig) -> Result<WatcherHandle> {
     {
         let mut guard = state.lock().expect("watcher mutex poisoned");
         let now = Utc::now();
-        guard.push_event(
-            now,
-            TelemetryEventKind::WatcherStarted,
-            format!("watching {}", canonical_repo.display()),
-        );
+        let start_summary = if cfg.global_mode {
+            "watching GLOBAL (multi-repo)".to_string()
+        } else {
+            format!("watching {}", canonical_repo.display())
+        };
+        guard.push_event(now, TelemetryEventKind::WatcherStarted, start_summary);
         guard.publish_snapshot(now);
     }
 
@@ -3965,5 +4061,170 @@ JSON
         assert!(md2.contains("gemini-4-neon-medium -> gemini-4-carbon-high"));
         // /compact already warned once, so it should not repeat
         assert!(!md2.contains("/compact"));
+    }
+
+    #[tokio::test]
+    async fn global_mode_routes_handoffs_per_repo_and_skips_non_git_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let repo_alpha = tmp.path().join("repo-alpha");
+        let repo_alpha_sub = repo_alpha.join("src");
+        let repo_beta = tmp.path().join("repo-beta");
+        let repo_wt = tmp.path().join("repo-wt");
+        let repo_wt_sub = repo_wt.join("pkg");
+        let scratch = tmp.path().join("scratch");
+
+        fs::create_dir_all(repo_alpha.join(".git")).unwrap();
+        fs::create_dir_all(&repo_alpha_sub).unwrap();
+        fs::create_dir_all(repo_beta.join(".git")).unwrap();
+        fs::create_dir_all(&repo_wt_sub).unwrap();
+        fs::write(
+            repo_wt.join(".git"),
+            "gitdir: /tmp/fake-main/.git/worktrees/repo-wt\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+
+        let mut cfg = WatcherConfig::new(tmp.path().to_path_buf());
+        cfg.global_mode = true;
+        cfg.dry_run = false;
+        cfg.wake_dir = Some(tmp.path().join("wake"));
+        cfg.history_path = Some(tmp.path().join("history.jsonl"));
+
+        let initial = WatcherSnapshot::initial(
+            cfg.repo_root.clone(),
+            cfg.model.clone(),
+            "Gemini Models".to_string(),
+            cfg.thresholds.yellow,
+            cfg.thresholds.red,
+            cfg.red_grace_turns,
+        );
+        let (tx, rx) = watch::channel(initial);
+        let state = Arc::new(Mutex::new(WatcherState::new(cfg, tx)));
+        let now = DateTime::parse_from_rfc3339("2026-12-28T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let notify = Notify::new();
+
+        {
+            let mut st = state.lock().unwrap();
+            st.apply_poll_success(make_usage(0.05), now);
+        }
+
+        // 1. Conversation in repo-alpha -> routes PostStopContext to repo-alpha and writes handoff.json there.
+        let alpha_ctx = {
+            let mut st = state.lock().unwrap();
+            let (r_pre, _) = st.handle_hook(
+                HookEventKind::PreInvocation,
+                HookPayload {
+                    conversation_id: "conv-alpha".to_string(),
+                    model_name: "gemini-4-neon-medium".to_string(),
+                    cwd: repo_alpha_sub.display().to_string(),
+                    ..Default::default()
+                },
+                now,
+                &notify,
+            );
+            assert!(
+                r_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    .as_str()
+                    .unwrap()
+                    .contains(
+                        &repo_alpha
+                            .join(".quotanap")
+                            .join("handoff.json")
+                            .display()
+                            .to_string()
+                    )
+            );
+            let (_, ctx) = st.handle_hook(
+                HookEventKind::Stop,
+                HookPayload {
+                    conversation_id: "conv-alpha".to_string(),
+                    cwd: repo_alpha_sub.display().to_string(),
+                    termination_reason: Some("checkpoint".to_string()),
+                    ..Default::default()
+                },
+                now + ChronoDuration::seconds(5),
+                &notify,
+            );
+            ctx
+        };
+        let alpha_ctx = alpha_ctx.expect("repo-alpha should produce PostStopContext");
+        assert_eq!(alpha_ctx.repo_root, fs::canonicalize(&repo_alpha).unwrap());
+        run_post_stop_actions(alpha_ctx, Arc::clone(&state)).await;
+        assert!(repo_alpha.join(".quotanap").join("handoff.json").exists());
+        assert!(!repo_beta.join(".quotanap").join("handoff.json").exists());
+
+        // 2. Conversation in git worktree (.git file) -> routes to repo-wt with [repo-wt] prefix.
+        let wt_ctx = {
+            let mut st = state.lock().unwrap();
+            let _ = st.handle_hook(
+                HookEventKind::PreInvocation,
+                HookPayload {
+                    conversation_id: "conv-wt".to_string(),
+                    model_name: "gemini-4-neon-medium".to_string(),
+                    cwd: repo_wt_sub.display().to_string(),
+                    ..Default::default()
+                },
+                now + ChronoDuration::seconds(10),
+                &notify,
+            );
+            let (_, ctx) = st.handle_hook(
+                HookEventKind::Stop,
+                HookPayload {
+                    conversation_id: "conv-wt".to_string(),
+                    cwd: repo_wt_sub.display().to_string(),
+                    termination_reason: Some("checkpoint".to_string()),
+                    ..Default::default()
+                },
+                now + ChronoDuration::seconds(15),
+                &notify,
+            );
+            ctx
+        };
+        let wt_ctx = wt_ctx.expect("worktree should produce PostStopContext");
+        assert_eq!(wt_ctx.repo_root, fs::canonicalize(&repo_wt).unwrap());
+
+        // 3. Conversation in non-git dir -> skips PostStopContext cleanly (non-blocking).
+        let scratch_ctx = {
+            let mut st = state.lock().unwrap();
+            let _ = st.handle_hook(
+                HookEventKind::PreInvocation,
+                HookPayload {
+                    conversation_id: "conv-scratch".to_string(),
+                    model_name: "gemini-4-neon-medium".to_string(),
+                    cwd: scratch.display().to_string(),
+                    ..Default::default()
+                },
+                now + ChronoDuration::seconds(20),
+                &notify,
+            );
+            let (_, ctx) = st.handle_hook(
+                HookEventKind::Stop,
+                HookPayload {
+                    conversation_id: "conv-scratch".to_string(),
+                    cwd: scratch.display().to_string(),
+                    termination_reason: Some("checkpoint".to_string()),
+                    ..Default::default()
+                },
+                now + ChronoDuration::seconds(25),
+                &notify,
+            );
+            ctx
+        };
+        assert!(
+            scratch_ctx.is_none(),
+            "non-git directory in global mode must skip handoff/git mutation"
+        );
+        assert!(!scratch.join(".quotanap").exists());
+
+        let snap = rx.borrow().clone();
+        assert!(snap.global_mode);
+        assert_eq!(snap.active_repos_count, 2);
+        assert!(
+            snap.recent_events
+                .iter()
+                .any(|e| e.summary.starts_with("[repo-wt] "))
+        );
     }
 }

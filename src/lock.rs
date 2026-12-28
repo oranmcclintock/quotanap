@@ -18,11 +18,21 @@ impl RepoLockGuard {
     ///
     /// Returns `Ok(None)` if another process currently holds the lock (`WouldBlock`).
     pub fn try_acquire(repo_root: &Path) -> Result<Option<Self>> {
-        let dir = repo_root.join(".quotanap");
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("failed to create lock directory {}", dir.display()))?;
+        Self::try_acquire_at(&repo_root.join(".quotanap").join("quotanap.lock"))
+    }
 
-        let path = dir.join("quotanap.lock");
+    /// Attempts to acquire an exclusive lockfile at `lock_path` without blocking.
+    ///
+    /// Returns `Ok(None)` if another process currently holds the lock (`WouldBlock`).
+    pub fn try_acquire_at(lock_path: &Path) -> Result<Option<Self>> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create lock directory {}", parent.display()))?;
+        }
+
+        let path = lock_path.to_path_buf();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)

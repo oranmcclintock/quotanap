@@ -636,6 +636,10 @@ pub struct WatcherSnapshot {
     pub cache_warm_remaining_secs: Option<i64>,
     #[serde(default)]
     pub transcript_bytes: Option<u64>,
+    #[serde(default)]
+    pub global_mode: bool,
+    #[serde(default)]
+    pub active_repos_count: usize,
 }
 
 impl WatcherSnapshot {
@@ -687,6 +691,8 @@ impl WatcherSnapshot {
             terminated: false,
             cache_warm_remaining_secs: None,
             transcript_bytes: None,
+            global_mode: false,
+            active_repos_count: 0,
         }
     }
 

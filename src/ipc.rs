@@ -250,6 +250,14 @@ pub fn watch_metadata_path(runtime_dir: &Path, repo_root: &Path) -> PathBuf {
     runtime_dir.join(format!("watch-{}.json", repo_hash(repo_root)))
 }
 
+pub fn global_watch_socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("watch-global.sock")
+}
+
+pub fn global_watch_metadata_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("watch-global.json")
+}
+
 fn watch_socket_path_canonical(runtime_dir: &Path, canonical_dir: &Path) -> PathBuf {
     let hash = fnv1a_128_hex(canonical_dir.as_os_str().as_encoded_bytes());
     let full = runtime_dir.join(format!("watch-{hash}.sock"));
@@ -367,9 +375,43 @@ pub fn has_any_watcher_socket(runtime_dir: &Path) -> bool {
     false
 }
 
+/// Walks upward from `cwd` (and then `workspace_paths`) to find the nearest git
+/// repository root containing a `.git` directory or `.git` file (worktree).
+pub fn resolve_git_repo_root(cwd: Option<&str>, workspace_paths: &[String]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(c) = cwd
+        && !c.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(c));
+    }
+    for wp in workspace_paths {
+        if !wp.trim().is_empty() {
+            candidates.push(PathBuf::from(wp));
+        }
+    }
+
+    for candidate in candidates {
+        let Some(mut dir) = resolve_existing_canonical_dir(&candidate) else {
+            continue;
+        };
+        loop {
+            if dir.join(".git").exists() {
+                return Some(dir);
+            }
+            match dir.parent() {
+                Some(parent) => dir = parent.to_path_buf(),
+                None => break,
+            }
+        }
+    }
+
+    None
+}
+
 /// Performs `.git`-bounded ancestor discovery across `cwd` and `workspace_paths`
 /// (falling back to `current_dir()` only when both are empty/absent).
 /// Stops walking upward immediately after checking a directory containing `.git`.
+/// If no per-repo watcher socket is found, falls back to `watch-global.sock` if present.
 pub fn discover_watcher_socket(
     runtime_dir: &Path,
     cwd: Option<&str>,
@@ -413,6 +455,11 @@ pub fn discover_watcher_socket(
                 None => break,
             }
         }
+    }
+
+    let global_sock = global_watch_socket_path(runtime_dir);
+    if global_sock.exists() {
+        return Some(global_sock);
     }
 
     None
@@ -1115,5 +1162,86 @@ mod tests {
         );
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn global_socket_recognized_and_per_repo_takes_precedence() {
+        let tmp = ipc_test_tempdir();
+        let rt_dir = tmp.path().join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let repo_a = tmp.path().join("repo-a");
+        let repo_a_sub = repo_a.join("src");
+        let repo_b = tmp.path().join("repo-b");
+        let repo_b_sub = repo_b.join("lib");
+        let worktree = tmp.path().join("repo-wt");
+        let worktree_sub = worktree.join("pkg");
+        let non_git = tmp.path().join("scratch");
+
+        fs::create_dir_all(repo_a.join(".git")).unwrap();
+        fs::create_dir_all(&repo_a_sub).unwrap();
+        fs::create_dir_all(repo_b.join(".git")).unwrap();
+        fs::create_dir_all(&repo_b_sub).unwrap();
+        fs::create_dir_all(&worktree_sub).unwrap();
+        // Git worktrees use a `.git` file pointing to the main repo's worktrees dir.
+        fs::write(
+            worktree.join(".git"),
+            "gitdir: /tmp/fake-main/.git/worktrees/repo-wt\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&non_git).unwrap();
+
+        assert!(!has_any_watcher_socket(&rt_dir));
+
+        // Create global socket only.
+        let global_sock = global_watch_socket_path(&rt_dir);
+        fs::write(&global_sock, b"").unwrap();
+        assert!(has_any_watcher_socket(&rt_dir));
+
+        // All repos (including worktree) fall back to global socket.
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(repo_a_sub.to_str().unwrap()), &[]),
+            Some(global_sock.clone())
+        );
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(repo_b_sub.to_str().unwrap()), &[]),
+            Some(global_sock.clone())
+        );
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(worktree_sub.to_str().unwrap()), &[]),
+            Some(global_sock.clone())
+        );
+
+        // Now add a per-repo socket for repo_a: repo_a must prefer its per-repo socket,
+        // while repo_b and worktree still fall back to global_sock.
+        let repo_a_sock = watch_socket_path(&rt_dir, &repo_a);
+        fs::write(&repo_a_sock, b"").unwrap();
+
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(repo_a_sub.to_str().unwrap()), &[]),
+            Some(repo_a_sock)
+        );
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(repo_b_sub.to_str().unwrap()), &[]),
+            Some(global_sock.clone())
+        );
+        assert_eq!(
+            discover_watcher_socket(&rt_dir, Some(worktree_sub.to_str().unwrap()), &[]),
+            Some(global_sock)
+        );
+
+        // Verify resolve_git_repo_root for normal repo, worktree (.git file), and non-git dir.
+        assert_eq!(
+            resolve_git_repo_root(Some(repo_a_sub.to_str().unwrap()), &[]),
+            Some(fs::canonicalize(&repo_a).unwrap())
+        );
+        assert_eq!(
+            resolve_git_repo_root(Some(worktree_sub.to_str().unwrap()), &[]),
+            Some(fs::canonicalize(&worktree).unwrap())
+        );
+        assert_eq!(
+            resolve_git_repo_root(Some(non_git.to_str().unwrap()), &[]),
+            None
+        );
     }
 }

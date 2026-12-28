@@ -1,6 +1,6 @@
 [package]
 name = "quotanap"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 description = "Quota-aware checkpoint-and-sleep supervisor for Antigravity CLI (agy)"
 readme = "README.md"
