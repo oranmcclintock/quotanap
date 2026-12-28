@@ -4,9 +4,9 @@ members = ["cargo:."]
 [dist]
 cargo-dist-version = "0.28.0"
 ci = "github"
-installers = ["shell", "powershell", "homebrew"]
+installers = ["shell", "powershell", "homebrew", "npm"]
 tap = "oranmcclintock/homebrew-tap"
-publish-jobs = ["homebrew"]
+publish-jobs = ["homebrew", "npm"]
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

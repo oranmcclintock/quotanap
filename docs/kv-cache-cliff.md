@@ -23,30 +23,30 @@ Setup:
 
 All raw JSONL traces, `manifest.json`, and watcher logs are published in [`bench/published/20261225_v0.4.1/`](../bench/published/20261225_v0.4.1/).
 
-| Model | Total 5h Burn (Cold -> Warm) | Total Savings | Post-T1 Burn (Cold -> Warm) |
-| :--- | :---: | :---: | :---: |
-| **`claude-sonnet-5-5-low`** | 20.35% -> **14.55%** | **-28.5%** | 14.88% -> 9.07% (-39.0%) |
-| **`gemini-4-neon-low`** | 1.53% -> **0.84%** | **-45.1%** | 0.59% -> 0.19% (-67.8%) |
-| **`gemini-4-neon-high`** *(high thinking)* | 0.43% -> 0.78% | +0.35 pp *(backfired)* | 0.20% -> 0.32% |
+| Model | Total 5h Burn (Cold -> Warm) | Total Delta (`pp` / `%`) | Post-T1 Burn (Cold -> Warm) | Post-T1 Delta (`pp` / `%`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`claude-sonnet-5-5-low`** | 20.35% -> **14.55%** | **-5.80 pp (-28.5%)** | 14.88% -> 9.07% | -5.81 pp (-39.0%) |
+| **`gemini-4-neon-low`** | 1.53% -> **0.84%** | **-0.69 pp (-45.1%)** | 0.59% -> 0.19% | -0.40 pp (-67.8%) |
+| **`gemini-4-neon-high`** *(high thinking)* | 0.43% -> 0.78% | +0.35 pp (+81.4%) | 0.20% -> 0.32% | +0.12 pp (+60.0%) |
 
-Every number above includes the cost of the keep-alive wakeup itself. On both `claude-sonnet-5-5-low` and `gemini-4-neon-low`, there was zero overlap between the control and treatment burn ranges.
+Every number above targets the **5-9 minute win window** and includes the cost of the keep-alive wakeup itself. On both `claude-sonnet-5-5-low` and `gemini-4-neon-low`, there was zero overlap between the control and treatment burn ranges.
 
 ## When keep-alive heartbeats backfire
 
-Look at the third row in the table above: on `gemini-4-neon-high`, keeping the cache warm actually burned *more* quota (`0.43% -> 0.78%`, or `+0.12 pp` post-T1).
+Look at the third row in the table above: on `gemini-4-neon-high`, keeping the cache warm actually burned *more* quota (`0.43% -> 0.78%`, `+0.35 pp / +81.4%` total; `+0.12 pp / +60.0%` post-T1).
 
 Why? Because high-thinking models spend roughly 2,400 thinking tokens per turn, and thinking/output tokens are weighted much higher than input tokens. On a 97 KB context, paying for an extra high-thinking wakeup turn cost more than re-prefilling the cold input cache.
 
-In practice, keep-alive heartbeats are only worth turning on when input prefill dominates. Skip them if:
-1. **Your commands finish in under 5 minutes.** The cache is already warm when the command returns.
-2. **Your context is small (under ~20k tokens).** Re-prefilling a tiny thread is cheap.
-3. **You are running high-thinking models on small-to-medium threads.** Thinking-token cost on the wakeup turn outweighs the input savings.
-4. **You are walking away for more than 9 minutes.** Cap keep-alives hard (for example, 3 heartbeats / 9 minutes max) so an idle terminal can never drain your 5-hour quota while you are away.
-5. **You are about to switch models mid-thread.** Switching models invalidates the previous model's KV cache anyway.
+In practice, keep-alive heartbeats only win inside the **5-9 minute window** when input prefill dominates. Skip them in both losing regimes and edge cases:
+1. **Commands under 5 minutes:** The 180s heartbeat can fire unnecessarily when the cache would have stayed warm naturally.
+2. **Gaps over 9 minutes:** Keep-alives are capped at 3 heartbeats (9 minutes) so an idle terminal cannot drain your quota, meaning 3 heartbeats fire and the cache still expires.
+3. **Small contexts (under ~20k tokens):** Re-prefilling a tiny thread is cheap.
+4. **High-thinking models on small-to-medium threads:** Thinking-token cost on the wakeup turn outweighs the input savings.
+5. **Mid-thread model switches:** Switching models invalidates the previous model's KV cache anyway.
 
 ## Reproducing the trace
 
-The open-source benchmark harness and supervisor used to collect these numbers is [quotanap](https://github.com/oranmcclintock/quotanap), a single static Rust binary for Antigravity (`agy`) quotas, 5-minute KV-cache warmth (`--keep-cache-warm`), weekly sprint pacing, and checkpoint handoffs.
+The open-source benchmark harness and supervisor used to collect these numbers is [quotanap](https://github.com/oranmcclintock/quotanap), a compiled Rust binary with zero runtime dependencies for Antigravity (`agy`) quotas, 5-minute KV-cache warmth (`--keep-cache-warm`), weekly sprint pacing, and checkpoint handoffs.
 
 You can recompute the tables directly from the published raw JSONL or run fresh paired trials yourself:
 

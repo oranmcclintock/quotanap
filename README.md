@@ -61,7 +61,7 @@ After waking from sleep, `quotanap` waits for network reconnect, runs a reset-dr
 
 `quotanap` polls `agy -p "/usage" --output-format json` on a 5s floor with exponential backoff and makes zero extra LLM API calls. It never passes `--agent` or mutates prompts while Green, so it does not thrash the prompt cache.
 
-It ships as a single static Rust binary with prebuilt releases for 6 targets (Linux, macOS, and Windows on `x86_64` and `arm64`) and no runtime dependencies. Hooks talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at `1.88-3.77 ms` p50. If a repo is unwatched or anything errors out, the hook returns a non-blocking pass-through with exit `0` so it will never break your IDE.
+It ships as a compiled Rust binary with zero runtime dependencies and prebuilt releases for 6 targets (Linux, macOS, and Windows on `x86_64` and `arm64`). Hooks talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at `1.88-3.77 ms` p50. If a repo is unwatched or anything errors out, the hook returns a non-blocking pass-through with exit `0` so it will never break your IDE.
 
 ## Benchmarks
 
@@ -71,19 +71,19 @@ Every raw JSONL run, `manifest.json`, and watcher log is published in [`bench/pu
 
 ### 1. Quota saved across a 6-minute build (`--keep-cache-warm`)
 
-N=2 ABBA pairs (4 runs per model), directional and reproducible locally. Each trial uses a deterministic 97 KB inline Rust fixture (identical Turn 1 input bytes across every trial) with a 360s build gap inside the same 5h window, measuring end-to-end Total 5h Burn (including keep-alive turns) alongside Post-T1 burn:
+N=2 ABBA pairs (4 runs per model), directional and reproducible locally. Track A specifically measures the **5-9 minute win window** (a 360s build gap inside the same 5h window) using a deterministic 97 KB inline Rust fixture (identical Turn 1 input bytes across every trial). Both absolute (`pp`) and relative (`%`) deltas are shown on every row:
 
-| Model | Total 5h Burn (Ctrl -> Treat) | Total Savings | Post-T1 Burn (Ctrl -> Treat) |
-| :--- | :---: | :---: | :---: |
-| **`claude-sonnet-5-5-low`** | 20.35% -> **14.55%** | **-28.5%** | 14.88% -> 9.07% (-39.0%) |
-| **`gemini-4-neon-low`** | 1.53% -> **0.84%** | **-45.1%** | 0.59% -> 0.19% (-67.8%) |
-| **`gemini-4-neon-high`** *(high thinking)* | 0.43% -> 0.78% | +0.35 pp *(see below)* | 0.20% -> 0.32% |
+| Model | Total 5h Burn (Ctrl -> Treat) | Total Delta (`pp` / `%`) | Post-T1 Burn (Ctrl -> Treat) | Post-T1 Delta (`pp` / `%`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`claude-sonnet-5-5-low`** | 20.35% -> **14.55%** | **-5.80 pp (-28.5%)** | 14.88% -> 9.07% | -5.81 pp (-39.0%) |
+| **`gemini-4-neon-low`** | 1.53% -> **0.84%** | **-0.69 pp (-45.1%)** | 0.59% -> 0.19% | -0.40 pp (-67.8%) |
+| **`gemini-4-neon-high`** *(high thinking)* | 0.43% -> 0.78% | +0.35 pp (+81.4%) | 0.20% -> 0.32% | +0.12 pp (+60.0%) |
 
 Note on `gemini-4-neon-high`: high-thinking models spend ~2,400 thinking tokens per turn, which outweighs a 97 KB input cache miss. Use `--keep-cache-warm` on large contexts or models where input prefill dominates (like `claude-sonnet-5-5` or `gemini-4-neon-low`).
 
 ### 2. Hook latency (200 runs each, warm page cache, `shell=False`)
 
-Measured on the static Rust binary over local IPC (Unix domain sockets / Named Pipes):
+Measured on a compiled Rust binary with zero runtime dependencies over local IPC (`Linux x86_64`, `quotanap 0.4.1`):
 
 | Hook path | p50 | p95 | p99 |
 | :--- | :---: | :---: | :---: |
@@ -91,10 +91,9 @@ Measured on the static Rust binary over local IPC (Unix domain sockets / Named P
 | `quotanap` watched `PreInvocation` | **2.00 ms** | 2.34 ms | 2.41 ms |
 | `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **2.44 ms** | 4.70 ms | 5.00 ms |
 | `quotanap` `Stop` guardrail check | **3.77 ms** | 6.05 ms | 6.61 ms |
+| Minimal Python hook startup + JSON parse (no IPC) | 41.58 ms | 59.54 ms | 70.59 ms |
 
-*(For reference, a minimal `python3` script doing `json.load` + `print("{}")` with no IPC measured `41.58 ms` p50 on the same host.)*
-
-### 3. Safety & 0-token checks
+### 3. Hook Contract & Safety Invariants
 
 Run `bash bench/track_c_invariants.sh` to verify all 4 automated checks pass:
 - `/compact` and mid-thread model-switch nudges send `systemMessage == ""` (0 tokens to the model).
@@ -113,7 +112,11 @@ bash bench/run_all.sh --tracks a,b,c --pairs 2 --model gemini-4-neon-low
 
 ### When not to use `--keep-cache-warm`
 
-Skip `--keep-cache-warm` if your commands finish in under 5 minutes (the cache is already warm when they return), if your context is under 20k tokens (re-prefilling is cheap), if you are on the final turn of a session, or if you are about to switch models mid-thread (which invalidates the previous model's cache anyway). For AFK gaps over 9 minutes, `quotanap` caps `Stop` keep-alives at 3 heartbeats (9 minutes) on purpose so an idle terminal cannot drain your quota.
+`--keep-cache-warm` is designed for the **5-9 minute win window**. It loses quota in both outside regimes:
+- **Commands under 5 minutes:** The 180s heartbeat can fire unnecessarily while the cache would have stayed warm on its own.
+- **Gaps over 9 minutes:** `quotanap` caps `Stop` keep-alives at 3 heartbeats (9 minutes) on purpose, so after 9 minutes 3 heartbeats have fired and the cache still expires.
+
+Also skip it if your context is under 20k tokens (re-prefilling is cheap), if you are running high-thinking models on small-to-medium threads, if you are on the final turn of a session, or if you are about to switch models mid-thread (which invalidates the previous model's cache anyway).
 
 ## Install and quick start
 
@@ -144,17 +147,25 @@ yay -S quotanap-bin
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/oranmcclintock/quotanap/releases/latest/download/quotanap-installer.ps1 | iex"
 ```
 
-Or install via Cargo (`crates.io` / `cargo-binstall`):
+Or install via Cargo (`crates.io` / `cargo-binstall`) or `npx`:
 
 ```sh
 cargo install quotanap
 # or prebuilt binary via cargo-binstall:
 cargo binstall quotanap
+# or via npm / npx:
+npx quotanap@latest
 ```
 
 ### Let `agy` install it for you
 
-Paste this 3-line prompt into Antigravity:
+Install the native Antigravity plugin (bundles the `/quotanap` skill):
+
+```sh
+agy plugin install https://github.com/oranmcclintock/quotanap
+```
+
+Or paste this 3-line prompt into Antigravity:
 
 ```text
 Install quotanap from https://github.com/oranmcclintock/quotanap using the official installer for my OS.

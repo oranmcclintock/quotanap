@@ -264,14 +264,18 @@ for ARM in "${ARMS[@]}"; do
   : > "$T2_OUT_FILE"
   : > "$T3_OUT_FILE"
 
-  # Turn 1: Deterministic inline fixture prompt
-  echo "[$(date -u +%H:%M:%S)]   [Turn 1] Sending deterministic inline fixture (${FIXTURE_BYTES} B)..."
+  # Turn 1: Deterministic inline fixture prompt with per-trial nonce (prevents cross-run prefix cache bleed)
+  TRIAL_NONCE="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+  TRIAL_TURN1_FILE="$TMP_ROOT/turn1_trial_${TRIAL_IDX}.txt"
+  printf '// benchmark-nonce: %s (%s trial %d)\n' "$TRIAL_NONCE" "$RUN_ID" "$TRIAL_IDX" > "$TRIAL_TURN1_FILE"
+  cat "$TURN1_PROMPT_FILE" >> "$TRIAL_TURN1_FILE"
+  echo "[$(date -u +%H:%M:%S)]   [Turn 1] Sending deterministic inline fixture (${FIXTURE_BYTES} B, nonce=${TRIAL_NONCE:0:8})..."
   T1_START="$(python3 -c 'import time; print(time.perf_counter())')"
   T1_EXIT=0
   (
     cd "$FIXTURE_DIR" && \
     QUOTANAP_RUNTIME_DIR="$RT_DIR" \
-    agy -p "$(cat "$TURN1_PROMPT_FILE")" \
+    agy -p "$(cat "$TRIAL_TURN1_FILE")" \
       --model "$MODEL" \
       --mode auto \
       --dangerously-skip-permissions \
