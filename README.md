@@ -47,7 +47,7 @@ It also tracks transcript file size and mid-thread model switches locally, surfa
 
 `quotanap plan` and `--pace` learn how much weekly quota your sprints burn in a local append-only `history.jsonl`, report whether you are `AHEAD`, `ON_TRACK`, or `OVER_BUDGET`, and scale your per-session cap so Monday does not eat Thursday. Velocity and spike breakers trip Red early if a single session burns `15.0%` of your weekly limit, exceeds your rolling hourly burn cap, or drops `8.0%` in one turn.
 
-For scripts or agents that need live spend without manual math, `quotanap quota --json` prints `session_weekly_spent_pct` and `budget_remaining_pct` directly. You can also run the watcher headlessly with `quotanap daemon start|stop|status` (or enable `auto_daemon = true` / `quotanap init --daemon`) so initialized repos enforce caps without keeping a second terminal open.
+For scripts or agents that need live spend without manual math, `quotanap quota --json` prints `session_weekly_spent_pct` and `budget_remaining_pct` directly. You can run a watcher per repo (`quotanap daemon start|stop|status`) or supervise **every repo on your machine from one daemon** with `quotanap daemon start --global --keep-cache-warm` (which dynamically discovers repos on the first hook and routes handoffs/WIP commits per repo).
 
 ### 3. When you still hit 0% (nap cleanly)
 
@@ -61,7 +61,7 @@ After waking from sleep, `quotanap` waits for network reconnect, runs a reset-dr
 
 `quotanap` polls `agy -p "/usage" --output-format json` on a 5s floor with exponential backoff and makes zero extra LLM API calls. It never passes `--agent` or mutates prompts while Green, so it does not thrash the prompt cache.
 
-It ships as a compiled Rust binary with zero runtime dependencies and prebuilt releases for 6 targets (Linux, macOS, and Windows on `x86_64` and `arm64`). Hooks talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at `1.88-3.77 ms` p50. If a repo is unwatched or anything errors out, the hook returns a non-blocking pass-through with exit `0` so it will never break your IDE.
+It ships as a compiled Rust binary with zero runtime dependencies and prebuilt releases for 6 targets (Linux, macOS, and Windows on `x86_64` and `arm64`). Hooks talk to the watcher over local IPC (Unix domain sockets on Linux/macOS, Named Pipes on Windows) at `2.08-2.39 ms` p50. If a repo is unwatched or anything errors out, the hook returns a non-blocking pass-through with exit `0` so it will never break your IDE.
 
 ## Benchmarks
 
@@ -83,15 +83,15 @@ Note on `gemini-4-neon-high`: high-thinking models spend ~2,400 thinking tokens 
 
 ### 2. Hook latency (200 runs each, warm page cache, `shell=False`)
 
-Measured on a compiled Rust binary with zero runtime dependencies over local IPC (`Linux x86_64`, `quotanap 0.4.1`):
+Measured on a compiled Rust binary with zero runtime dependencies over local IPC (`Linux x86_64`, `quotanap 0.5.0`):
 
 | Hook path | p50 | p95 | p99 |
 | :--- | :---: | :---: | :---: |
-| `quotanap` unwatched repo (instant exit) | **1.88 ms** | 2.15 ms | 2.40 ms |
-| `quotanap` watched `PreInvocation` | **2.00 ms** | 2.34 ms | 2.41 ms |
-| `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **2.44 ms** | 4.70 ms | 5.00 ms |
-| `quotanap` `Stop` guardrail check | **3.77 ms** | 6.05 ms | 6.61 ms |
-| Minimal Python hook startup + JSON parse (no IPC) | 41.58 ms | 59.54 ms | 70.59 ms |
+| `quotanap` unwatched repo (instant exit) | **2.08 ms** | 2.54 ms | 2.73 ms |
+| `quotanap` watched `PreInvocation` | **2.39 ms** | 4.33 ms | 4.85 ms |
+| `quotanap` `PreToolUse` (`NotificationTimeoutSeconds=180`) | **2.15 ms** | 2.58 ms | 2.80 ms |
+| `quotanap` `Stop` guardrail check | **2.29 ms** | 2.69 ms | 2.88 ms |
+| Minimal Python hook startup + JSON parse (no IPC) | 34.80 ms | 53.75 ms | 75.36 ms |
 
 ### 3. Hook Contract & Safety Invariants
 
@@ -182,8 +182,8 @@ quotanap init --keep-cache-warm
 # 2. Check your weekly sprint budget (0 tokens)
 quotanap plan
 
-# 3. Run headlessly in the background (or pass --daemon to quotanap init)
-quotanap daemon start
+# 3. Run headlessly in the background (single repo, or --global for all repos)
+quotanap daemon start --global --keep-cache-warm
 
 # Or watch live in a terminal with weekly auto-pacing
 quotanap -d . --pace
