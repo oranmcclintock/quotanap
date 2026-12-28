@@ -184,6 +184,10 @@ To remove the `hooks.json` entry and `/quotanap` skill in one line:
 quotanap uninstall-ide
 ```
 
+## ToS & Account Safety
+
+`quotanap` is not a proxy, OAuth scraper, or third-party harness wrapper. It never touches Google credentials, never spoofs IDE headers, and makes zero outbound network calls of its own. Quota checks rely strictly on official local `agy` CLI commands (`agy -p "/usage" --output-format json`), and optional cache keep-warm timers use documented `agy` hooks (`NotificationTimeoutSeconds=180`, hard-capped at 3 heartbeats) consistent with Google's December 2026 Antigravity Terms of Service update. All hooks fail open: if `quotanap` stops or times out, your `agy` session continues uninterrupted.
+
 ### Platform support and timer-free mode
 
 CI tests Linux, macOS, and Windows (`x86_64` and `arm64` prebuilt binaries). On WSL2, Docker, headless SSH, or any machine where you do not want OS wake timers (`systemd --user`, `launchd`, or Task Scheduler), `quotanap` degrades cleanly without timers so `--keep-cache-warm`, `quotanap plan`, and `quotanap daemon` still work out of the box.
