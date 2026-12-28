@@ -4124,17 +4124,15 @@ JSON
                 now,
                 &notify,
             );
+            let expected_alpha_handoff = std::fs::canonicalize(&repo_alpha)
+                .unwrap_or_else(|_| repo_alpha.clone())
+                .join(".quotanap")
+                .join("handoff.json");
             assert!(
                 r_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
                     .as_str()
                     .unwrap()
-                    .contains(
-                        &repo_alpha
-                            .join(".quotanap")
-                            .join("handoff.json")
-                            .display()
-                            .to_string()
-                    )
+                    .contains(&expected_alpha_handoff.display().to_string())
             );
             let (_, ctx) = st.handle_hook(
                 HookEventKind::Stop,
