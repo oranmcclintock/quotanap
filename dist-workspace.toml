@@ -7,8 +7,6 @@ ci = "github"
 installers = ["shell", "powershell", "homebrew"]
 tap = "oranmcclintock/homebrew-tap"
 publish-jobs = ["homebrew"]
-# Once oranmcclintock/homebrew-tap exists, add "homebrew" to installers above and uncomment:
-# tap = "oranmcclintock/homebrew-tap"
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",

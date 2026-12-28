@@ -795,14 +795,18 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let script = tmp.path().join("mock-agy-ok.sh");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat <<'EOF'\n{SAMPLE_USAGE_JSON}\nEOF\n"),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        let tmp_script = tmp.path().join(".mock-agy-ok.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_script).unwrap();
+            f.write_all(format!("#!/bin/sh\ncat <<'EOF'\n{SAMPLE_USAGE_JSON}\nEOF\n").as_bytes())
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&tmp_script).unwrap().permissions();
         perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        std::fs::set_permissions(&tmp_script, perms).unwrap();
+        std::fs::rename(&tmp_script, &script).unwrap();
 
         let provider: Box<dyn QuotaProvider> = Box::new(AgyQuotaProvider {
             agy_bin: script.to_string_lossy().into_owned(),
