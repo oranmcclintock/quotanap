@@ -134,13 +134,6 @@ Homebrew (macOS / Linux):
 brew install oranmcclintock/tap/quotanap
 ```
 
-Arch Linux (AUR):
-
-```sh
-yay -S quotanap-bin
-# or: paru -S quotanap-bin
-```
-
 ### Windows (PowerShell)
 
 ```powershell
@@ -170,7 +163,7 @@ Or paste this 3-line prompt into Antigravity:
 ```text
 Install quotanap from https://github.com/oranmcclintock/quotanap using the official installer for my OS.
 Run `quotanap init --keep-cache-warm --daemon` in this repo so hooks and the background daemon are active.
-Run `quotanap plan` and report my current weekly quota pace.
+Run `quotanap doctor` and `quotanap plan` to verify local hooks/IPC and report my current weekly quota pace.
 ```
 
 ### Run it in any repo
@@ -185,6 +178,9 @@ quotanap plan
 # 3. Run headlessly in the background (single repo, or --global for all repos)
 quotanap daemon start --global --keep-cache-warm
 
+# 4. Verify hooks, local IPC, and daemon health (0 tokens, <100ms)
+quotanap doctor
+
 # Or watch live in a terminal with weekly auto-pacing
 quotanap -d . --pace
 ```
@@ -197,7 +193,7 @@ quotanap uninstall-ide
 
 ## ToS & Account Safety
 
-`quotanap` is not a proxy, OAuth scraper, or third-party harness wrapper. It never touches Google credentials, never spoofs IDE headers, and makes zero outbound network calls of its own. Quota checks rely strictly on official local `agy` CLI commands (`agy -p "/usage" --output-format json`), and optional cache keep-warm timers use documented `agy` hooks (`NotificationTimeoutSeconds=180`, hard-capped at 3 heartbeats) consistent with Google's December 2026 Antigravity Terms of Service update. All hooks fail open: if `quotanap` stops or times out, your `agy` session continues uninterrupted.
+`quotanap` is not a proxy, OAuth scraper, or third-party harness wrapper. It never touches Google credentials, never spoofs IDE headers, and makes zero outbound network calls of its own. CI enforces a zero-network test (`tests/doctor_and_network_audit.rs`) proving `Cargo.toml` and `Cargo.lock` contain zero HTTP client crates and `src/` makes zero outbound network calls. Quota checks rely strictly on official local `agy` CLI commands (`agy -p "/usage" --output-format json`), and optional cache keep-warm timers use documented `agy` hooks (`NotificationTimeoutSeconds=180`, hard-capped at 3 heartbeats) consistent with Google's December 2026 Antigravity Terms of Service update. If `quotanap` stops or times out, hooks return cleanly so your `agy` session continues uninterrupted.
 
 ### Platform support and timer-free mode
 

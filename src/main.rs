@@ -356,6 +356,20 @@ enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
+
+    /// Run fast, read-only local health checks (0 tokens)
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        #[arg(short = 'd', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        runtime_dir: Option<PathBuf>,
+        #[arg(long)]
+        gemini_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -945,6 +959,32 @@ fn dispatch_sync(cli: Cli) -> Result<ExitCode> {
         )),
 
         Commands::Daemon { action } => run_daemon_command(action),
+
+        Commands::Doctor {
+            json,
+            dir,
+            global,
+            runtime_dir,
+            gemini_dir,
+        } => {
+            let report = quotanap::doctor::run_doctor(&quotanap::doctor::DoctorOptions {
+                dir,
+                global,
+                runtime_dir,
+                gemini_dir,
+                agy_bin_override: None,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", quotanap::doctor::format_doctor_report(&report));
+            }
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
     }
 }
 

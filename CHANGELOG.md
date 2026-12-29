@@ -2,6 +2,12 @@
 
 All notable changes to `quotanap` are documented in this file.
 
+## [0.5.1] - 2026-12-29
+
+### Added
+- `quotanap doctor` (`--json`, `-d`, `--global`): 6-check local health and latency verifier (0 tokens, <100ms).
+- Automated CI zero-network proof (`tests/doctor_and_network_audit.rs`) verifying zero HTTP client crates in `Cargo.toml` / `Cargo.lock` and zero raw outbound sockets in `src/`.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed
